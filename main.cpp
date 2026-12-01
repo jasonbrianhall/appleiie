@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "disk.h"
+#include "joystick.h"
 #include "memory.h"
 #include "ppu.h"
 #include "speaker.h"
@@ -31,12 +32,15 @@ public:
     DiskII disk;
     Speaker speaker;
     CPU6502 cpu{&mem};
+    HostJoystick joystick;
+    bool appleKey[2] = {false, false};  // Open/Closed Apple held on the keyboard
 
     bool warp = false;          // run as fast as possible
     bool fastDisk = true;       // run at full speed while a drive motor is on
     bool capsLock = true;       // force typed letters to upper case
     bool running = true;
-    std::deque<uint8_t> typeQueue;
+    std::deque<uint16_t> typeQueue;   // 0x100 = pause one second
+    uint64_t typePauseUntil = 0;
 
     Emulator() {
         mem.video = &video;
@@ -88,6 +92,9 @@ public:
             if (c == '\\' && i + 1 < s.size() && s[i + 1] == 'n') {
                 typeQueue.push_back('\r');
                 i++;
+            } else if (c == '\\' && i + 1 < s.size() && s[i + 1] == 'p') {
+                typeQueue.push_back(0x100);
+                i++;
             } else if (c == '\n' || c == '\r') {
                 if (c == '\r' && i + 1 < s.size() && s[i + 1] == '\n') i++;
                 typeQueue.push_back('\r');
@@ -113,8 +120,12 @@ public:
         uint64_t target = cpu.totalCycles + n;
         while (cpu.totalCycles < target) {
             // Feed queued/pasted text once the program has read the last key
-            if (!typeQueue.empty() && keyboard.waitingForKey()) {
-                keyboard.injectKey(typeQueue.front());
+            if (!typeQueue.empty() && typeQueue.front() == 0x100 && cpu.totalCycles >= typePauseUntil) {
+                typeQueue.pop_front();
+                typePauseUntil = cpu.totalCycles + (uint64_t)CPU_HZ;
+            }
+            if (!typeQueue.empty() && cpu.totalCycles >= typePauseUntil && keyboard.waitingForKey()) {
+                keyboard.injectKey((uint8_t)typeQueue.front());
                 typeQueue.pop_front();
             }
             for (int i = 0; i < 64 && cpu.totalCycles < target; i++) cpu.executeInstruction();
@@ -126,8 +137,20 @@ public:
 
     uint64_t frameCount() const { return cpu.totalCycles / CYCLES_PER_FRAME; }
 
+    // Copy joystick and Apple-key state to the game port. With no joystick
+    // the paddle inputs read like an empty port (timer runs to the maximum).
+    void updateGamePort() {
+        joystick.poll();
+        bool js = joystick.connected();
+        for (int i = 0; i < 4; i++) mem.paddle[i] = js ? joystick.paddle[i] : 255;
+        mem.button[0] = appleKey[0] || (js && joystick.button[0]);
+        mem.button[1] = appleKey[1] || (js && joystick.button[1]);
+        mem.button[2] = js && joystick.button[2];
+    }
+
     // Advance emulation by wall-clock time elapsed (seconds).
     void advance(double seconds, double maxWallSeconds) {
+        updateGamePort();
         if (fullSpeed()) {
             auto start = std::chrono::steady_clock::now();
             do {
@@ -168,6 +191,7 @@ public:
             }
             if (disk.isMotorOn() && disk.currentDrive() == d) s += " [T" + std::to_string(disk.currentTrack(d)) + "]";
         }
+        if (joystick.connected()) s += "  |  Joystick";
         if (warp) s += "  |  WARP";
         return s;
     }
@@ -327,9 +351,9 @@ static gboolean on_key_press(GtkWidget*, GdkEventKey* ev, gpointer) {
         break;
     case GDK_KEY_Caps_Lock: e.capsLock = !e.capsLock; return TRUE;
     case GDK_KEY_Alt_L: case GDK_KEY_Meta_L: case GDK_KEY_Super_L:
-        e.mem.button[0] = true; return TRUE;   // Open Apple
+        e.appleKey[0] = true; return TRUE;   // Open Apple
     case GDK_KEY_Alt_R: case GDK_KEY_Meta_R: case GDK_KEY_Super_R: case GDK_KEY_ISO_Level3_Shift:
-        e.mem.button[1] = true; return TRUE;   // Closed Apple
+        e.appleKey[1] = true; return TRUE;   // Closed Apple
     }
 
     if (ctrl && (kv == 'q' || kv == 'Q')) {
@@ -365,9 +389,9 @@ static gboolean on_key_release(GtkWidget*, GdkEventKey* ev, gpointer) {
     Emulator& e = *g_emu;
     switch (ev->keyval) {
     case GDK_KEY_Alt_L: case GDK_KEY_Meta_L: case GDK_KEY_Super_L:
-        e.mem.button[0] = false; return TRUE;
+        e.appleKey[0] = false; return TRUE;
     case GDK_KEY_Alt_R: case GDK_KEY_Meta_R: case GDK_KEY_Super_R: case GDK_KEY_ISO_Level3_Shift:
-        e.mem.button[1] = false; return TRUE;
+        e.appleKey[1] = false; return TRUE;
     }
     g_keysHeld.erase(ev->hardware_keycode);
     e.keyboard.setKeyHeld(!g_keysHeld.empty());
@@ -377,22 +401,11 @@ static gboolean on_key_release(GtkWidget*, GdkEventKey* ev, gpointer) {
 static gboolean on_focus_out(GtkWidget*, GdkEvent*, gpointer) {
     g_keysHeld.clear();
     g_emu->keyboard.setKeyHeld(false);
-    g_emu->mem.button[0] = g_emu->mem.button[1] = false;
+    g_emu->appleKey[0] = g_emu->appleKey[1] = false;
     return FALSE;
 }
 
-// Mouse acts as the joystick / paddles
-static gboolean on_motion(GtkWidget*, GdkEventMotion* ev, gpointer) {
-    double fx = (ev->x - g_imgX) / g_imgW, fy = (ev->y - g_imgY) / g_imgH;
-    g_emu->mem.paddle[0] = (uint8_t)std::clamp(fx * 255.0, 0.0, 255.0);
-    g_emu->mem.paddle[1] = (uint8_t)std::clamp(fy * 255.0, 0.0, 255.0);
-    return FALSE;
-}
-
-static gboolean on_button(GtkWidget* w, GdkEventButton* ev, gpointer) {
-    bool down = ev->type == GDK_BUTTON_PRESS;
-    if (ev->button == 1) g_emu->mem.button[0] = down;
-    if (ev->button == 3) g_emu->mem.button[1] = down;
+static gboolean on_click(GtkWidget* w, GdkEventButton*, gpointer) {
     gtk_widget_grab_focus(w);
     return TRUE;
 }
@@ -465,9 +478,9 @@ static GtkWidget* build_menus() {
             "F12        Reset (Ctrl-Reset)\n"
             "Ctrl+F12   Power cycle (reboot)\n"
             "Shift+Ins  Paste text\n"
-            "Left Alt   Open Apple / joystick button 0\n"
-            "Right Alt  Closed Apple / joystick button 1\n"
-            "Mouse      Joystick (buttons = fire buttons)\n"
+            "Left Alt   Open Apple (joystick button 0)\n"
+            "Right Alt  Closed Apple (joystick button 1)\n"
+            "Joystick   Any Linux joystick/gamepad (/dev/input/js*)\n"
             "Ctrl+Q     Quit");
         gtk_dialog_run(GTK_DIALOG(m));
         gtk_widget_destroy(m);
@@ -489,12 +502,10 @@ static void runGTK(int argc, char* argv[]) {
     g_drawing = gtk_drawing_area_new();
     gtk_widget_set_size_request(g_drawing, 560, 384);
     gtk_box_pack_start(GTK_BOX(box), g_drawing, TRUE, TRUE, 0);
-    gtk_widget_add_events(g_drawing, GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    gtk_widget_add_events(g_drawing, GDK_BUTTON_PRESS_MASK);
 
     g_signal_connect(g_drawing, "draw", G_CALLBACK(on_draw), NULL);
-    g_signal_connect(g_drawing, "motion-notify-event", G_CALLBACK(on_motion), NULL);
-    g_signal_connect(g_drawing, "button-press-event", G_CALLBACK(on_button), NULL);
-    g_signal_connect(g_drawing, "button-release-event", G_CALLBACK(on_button), NULL);
+    g_signal_connect(g_drawing, "button-press-event", G_CALLBACK(on_click), NULL);
     g_signal_connect(g_window, "key-press-event", G_CALLBACK(on_key_press), NULL);
     g_signal_connect(g_window, "key-release-event", G_CALLBACK(on_key_release), NULL);
     g_signal_connect(g_window, "focus-out-event", G_CALLBACK(on_focus_out), NULL);
@@ -586,6 +597,7 @@ static void runHeadless(double seconds, const std::string& screenshot) {
     uint64_t done = 0;
     while (done < total) {
         uint64_t n = std::min<uint64_t>(CYCLES_PER_FRAME, total - done);
+        e.updateGamePort();
         e.run(n);
         done += n;
     }
@@ -630,7 +642,7 @@ static void usage(const char* prog) {
         << "Options:\n"
         << "  -ncurses             Text-only terminal frontend\n"
         << "  -input FILE          Type the contents of FILE (e.g. a BASIC listing)\n"
-        << "  -type TEXT           Type TEXT after boot (use \\n for Return)\n"
+        << "  -type TEXT           Type TEXT after boot (\\n = Return, \\p = pause 1 second)\n"
         << "  -wp                  Insert disks write-protected\n"
         << "  -mono                Start with a green monochrome monitor\n"
         << "  -nosound             Disable audio\n"

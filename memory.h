@@ -55,7 +55,7 @@ public:
     bool intC8Rom = false;
 
     // Game I/O
-    uint8_t paddle[4] = {127, 127, 127, 127};
+    uint8_t paddle[4] = {255, 255, 255, 255};  // 255 = nothing connected
     bool button[3] = {false, false, false};
     uint64_t paddleTriggerCycle = 0;
 
