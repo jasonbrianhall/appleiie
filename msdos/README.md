@@ -4,8 +4,8 @@ Apple IIe Emulator for MS-DOS
 The emulator built as a 32-bit protected-mode (DPMI) DOS program with
 SDL3's DOS port: VESA/VGA video, Sound Blaster, keyboard and gameport
 joystick, with menus like WarpNES's. It is the same emulator as on Linux:
-Apple ][+, //e and enhanced
-//e, Disk II with .dsk/.do/.po/.nib and .woz (copy-protected) disks.
+Apple ][+, //e and enhanced //e, Disk II with .dsk/.do/.po/.nib and .woz
+(copy-protected) disks.
 
 
 Running it
