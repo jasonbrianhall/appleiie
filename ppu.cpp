@@ -1,492 +1,314 @@
 #include "ppu.h"
-#include <cstdio>
-#include <iostream>
+#include "charset.h"
+#include "memory.h"
 
-// ========== AppleIIVideo ==========
+// Standard Apple II 16-colour palette (lo-res / double hi-res numbering)
+const uint32_t AppleIIVideo::PALETTE[16] = {
+    0x000000,  // 0  black
+    0xE31E60,  // 1  magenta
+    0x604EBD,  // 2  dark blue
+    0xFF44FD,  // 3  purple / violet
+    0x00A360,  // 4  dark green
+    0x9C9C9C,  // 5  grey 1
+    0x14CFFD,  // 6  medium blue
+    0xD0C3FF,  // 7  light blue
+    0x607203,  // 8  brown
+    0xFF6A3C,  // 9  orange
+    0x9C9C9C,  // 10 grey 2
+    0xFFA0D0,  // 11 pink
+    0x14F53C,  // 12 light green
+    0xD0DD8D,  // 13 yellow
+    0x72FFD0,  // 14 aqua
+    0xFFFFFF,  // 15 white
+};
 
-AppleIIVideo::AppleIIVideo() 
-    : currentMode(TEXT_MODE), displayPage2(false), fullScreen(true), hiResMode(false), 
-      pageFlip(false), surface(nullptr), cr(nullptr), cursorPos(0) {
-  memset(textMemory, 0x20, sizeof(textMemory));
-  memset(loResMemory, 0, sizeof(loResMemory));
-  memset(hiResPage1, 0, sizeof(hiResPage1));
-  memset(hiResPage2, 0, sizeof(hiResPage2));
+static const int HGR_VIOLET = 3, HGR_GREEN = 12, HGR_BLUE = 6, HGR_ORANGE = 9;
+
+AppleIIVideo::AppleIIVideo(AppleIIMemory* m) : mem(m) {
+    memset(framebuffer, 0, sizeof(framebuffer));
 }
 
-// ========== Mode Control ==========
-
-void AppleIIVideo::setTextMode() {
-  if (currentMode != TEXT_MODE) {
-    currentMode = TEXT_MODE;
-    debugLog << "Video mode changed to TEXT\n";
-    debugLog.flush();
-  }
+void AppleIIVideo::reset(bool iie) {
+    isIIe = iie;
+    col80 = false;
+    altChar = false;
+    dhires = false;
+    for (bool& a : an) a = false;
 }
 
-void AppleIIVideo::setLoResMode() {
-  if (currentMode != LORES_MODE) {
-    currentMode = LORES_MODE;
-    debugLog << "Video mode changed to LO-RES\n";
-    debugLog.flush();
-  }
-}
-
-void AppleIIVideo::setHiResMode() {
-  if (currentMode != HIRES_MODE) {
-    currentMode = HIRES_MODE;
-    hiResMode = true;
-    debugLog << "Video mode changed to HI-RES\n";
-    debugLog.flush();
-  }
-}
-
-void AppleIIVideo::setMixedMode() {
-  // Mixed mode: lower 4 lines show text, rest shows graphics
-  currentMode = HIRES_MODE;
-  debugLog << "Video mode changed to MIXED (HI-RES with text overlay)\n";
-  debugLog.flush();
-}
-
-void AppleIIVideo::setPage2(bool page2) {
-  displayPage2 = page2;
-  if (currentMode == HIRES_MODE) {
-    debugLog << "Hi-Res display switched to page " << (page2 ? "2" : "1") << "\n";
-    debugLog.flush();
-  }
-}
-
-void AppleIIVideo::setFullScreen(bool screenmode) {
-  fullScreen=screenmode;
-}
-
-
-void AppleIIVideo::handleGraphicsSoftSwitch(uint16_t address) {
-  // Apple II soft switches for graphics control
-  // $C050 - Graphics Mode (read/write, toggles)
-  // $C051 - Text Mode (read/write, toggles)
-  // $C052 - FULL SCREEN mode (no text window)
-  // $C053 - MIXED mode (text window at bottom)
-  // $C054 - PAGE 1 (display $2000-$3FFF for hi-res)
-  // $C055 - PAGE 2 (display $4000-$5FFF for hi-res)
-  // $C056 - LO-RES mode
-  // $C057 - HI-RES mode
-  switch (address & 0xFF) {
-    case 0x50:  // Graphics Mode
-      debugLog << "Soft switch at $c050 -> GRAPHICS mode (LO-RES)\n";
-      setLoResMode(); 
-      break;
-    case 0x51:  // Text Mode
-      debugLog << "Soft switch at $c051 -> TEXT mode\n";
-      setTextMode();
-      break;
-    case 0x52:  // FULL SCREEN
-      debugLog << "Soft switch at $c052 -> FS Mode\n";
-      setFullScreen(true);
-      break;
-    case 0x53:  // MIXED mode
-      debugLog << "Soft switch at $c053 -> MIXED mode\n";
-      setFullScreen(false);
-      break;
-    case 0x54:  // PAGE 1
-      debugLog << "Soft switch at $c054 -> PAGE 1\n";
-      setPage2(false);
-      break;
-    case 0x55:  // PAGE 2
-      debugLog << "Soft switch at $c055 -> PAGE 2\n";
-      setPage2(true);
-      break;
-    case 0x56:  // LO-RES mode
-      debugLog << "Soft switch at $c056 -> Lo-RES mode\n";
-      setLoResMode();
-      hiResMode = false;
-      break;
-    case 0x57:  // HI-RES mode
-      debugLog << "Soft switch at $c057 -> Hi-RES mode\n";
-      setHiResMode();
-      hiResMode = true;
-      break;
-  }
-  debugLog.flush();
-}
-
-// ========== Text Mode Address Mapping ==========
-
-int AppleIIVideo::getRowFromAddress(uint16_t address) {
-  static const uint16_t rowStarts[24] = {
-      0x0400, 0x0480, 0x0500, 0x0580, 0x0600, 0x0680, 0x0700, 0x0780, 0x0428,
-      0x04A8, 0x0528, 0x05A8, 0x0628, 0x06A8, 0x0728, 0x07A8, 0x0450, 0x04D0,
-      0x0550, 0x05D0, 0x0650, 0x06D0, 0x0750, 0x07D0};
-
-  for (int row = 0; row < 24; ++row) {
-    uint16_t start = rowStarts[row];
-    if (address >= start && address < start + 0x28) {
-      return row;
+void AppleIIVideo::softSwitch(uint8_t lo, bool iie) {
+    switch (lo) {
+    case 0x50: text = false; break;
+    case 0x51: text = true; break;
+    case 0x52: mixed = false; break;
+    case 0x53: mixed = true; break;
+    case 0x54: page2 = false; break;
+    case 0x55: page2 = true; break;
+    case 0x56: hires = false; break;
+    case 0x57: hires = true; break;
+    default:
+        if (lo >= 0x58 && lo <= 0x5F) {
+            an[(lo - 0x58) >> 1] = (lo & 1) != 0;
+            if (iie && lo == 0x5E) dhires = true;
+            if (iie && lo == 0x5F) dhires = false;
+        }
+        break;
     }
-  }
-  return -1;
 }
 
-int AppleIIVideo::getColumnFromAddress(uint16_t address) {
-  static const uint16_t rowStarts[24] = {
-      0x0400, 0x0480, 0x0500, 0x0580, 0x0600, 0x0680, 0x0700, 0x0780,
-      0x0428, 0x04A8, 0x0528, 0x05A8, 0x0628, 0x06A8, 0x0728, 0x07A8,
-      0x0450, 0x04D0, 0x0550, 0x05D0, 0x0650, 0x06D0, 0x0750, 0x07D0};
+uint16_t AppleIIVideo::textRowAddress(int row, bool p2) {
+    return (p2 ? 0x0800 : 0x0400) + ((row & 7) << 7) + (row >> 3) * 40;
+}
 
-  for (int row = 0; row < 24; ++row) {
-    uint16_t start = rowStarts[row];
-    if (address >= start && address < start + 0x28) {
-      return address - start;
+uint16_t AppleIIVideo::hiresRowAddress(int line, bool p2) {
+    return (p2 ? 0x4000 : 0x2000) + ((line & 7) << 10) + (((line >> 3) & 7) << 7) + (line >> 6) * 40;
+}
+
+bool AppleIIVideo::displayPage2() const {
+    // With 80STORE on, PAGE2 selects aux memory rather than the display page
+    return page2 && !(isIIe && mem->store80);
+}
+
+bool AppleIIVideo::inVBL(uint64_t cycle) const {
+    return (cycle % 17030) >= 192 * 65;
+}
+
+uint8_t AppleIIVideo::floatingBus(uint64_t cycle) const {
+    int c = (int)(cycle % 17030);
+    int v = (c / 65) % 192;
+    int h = c % 65;
+    int col = h < 25 ? 0 : h - 25;
+    bool p2 = displayPage2();
+    bool textLine = text || (mixed && v >= 160);
+    uint16_t addr = (!textLine && hires) ? hiresRowAddress(v, p2) : textRowAddress(v >> 3, p2);
+    return mem->peekMain(addr + col);
+}
+
+uint32_t AppleIIVideo::monoColor() const {
+    switch (displayType) {
+    case MONO_GREEN: return 0x33FF66;
+    case MONO_AMBER: return 0xFFB000;
+    default: return 0xFFFFFF;
     }
-  }
-  return -1;
 }
 
-uint16_t AppleIIVideo::screenAddrToLinear(uint16_t screenAddr) {
-  if (screenAddr < 0x400 || screenAddr >= 0x800)
-    return 0;
-
-  uint16_t row = getRowFromAddress(screenAddr);
-  uint16_t col = getColumnFromAddress(screenAddr);
-
-  if (col < 0x28) {
-    return row * 0x28 + col;
-  }
-  return 0;
+// In monochrome modes, convert a colour to a shade of the monitor phosphor
+uint32_t AppleIIVideo::tint(uint32_t rgb) const {
+    if (displayType == COLOR) return rgb;
+    int r = (rgb >> 16) & 0xFF, g = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+    int lum = (r * 30 + g * 59 + b * 11) / 100;
+    uint32_t m = monoColor();
+    int mr = ((m >> 16) & 0xFF) * lum / 255;
+    int mg = ((m >> 8) & 0xFF) * lum / 255;
+    int mb = (m & 0xFF) * lum / 255;
+    return (mr << 16) | (mg << 8) | mb;
 }
 
-// ========== Hi-Res Mode Address Mapping ==========
-
-int AppleIIVideo::getHiResRow(uint16_t address) {
-  uint16_t offset = address & 0x1FFF;
-  
-  int section = (offset >> 10) & 0x7;      // Bits 10-12: section (0-7)
-  int offset_in_section = offset & 0x3FF; // Bits 0-9: offset within section
-  int row_in_section = (offset_in_section >> 7) & 0x7; // Bits 7-9: row in section
-  
-  // Map section to base row using the three-way interleave
-  static const int base_rows[8] = {0, 64, 128, 8, 72, 136, 16, 80};
-  int row = base_rows[section] + row_in_section;
-  
-  if (row >= HIRES_HEIGHT) row = HIRES_HEIGHT - 1;
-  return row;
+inline void AppleIIVideo::putPixel(int x, int line, uint32_t c) {
+    uint32_t* p = &framebuffer[(line * 2) * FB_WIDTH + x];
+    p[0] = c;
+    p[FB_WIDTH] = scanlines ? ((c >> 1) & 0x7F7F7F) : c;
 }
 
-int AppleIIVideo::getHiResCol(uint16_t address) {
-  uint16_t offset = address & 0x1FFF;
-  int posInPage = offset % 0x100;
-  int colByte = posInPage % 0x80;  // 0-127 (128 bytes = 280 pixels at 7 bits per byte)
-  return colByte * 7;  // Each byte holds 7 pixels
-}
+// ---------------------------------------------------------------------------
+// Text
 
-uint16_t AppleIIVideo::hiResAddrToLinear(uint16_t address) {
-  return getHiResRow(address) * HIRES_WIDTH + getHiResCol(address);
-}
-
-// ========== Memory Access ==========
-
-void AppleIIVideo::writeByte(uint16_t address, uint8_t value) {
-  // Text/Lo-Res mode writes
-  if (address >= TEXT_START && address < TEXT_END) {
-    uint16_t linearAddr = screenAddrToLinear(address);
-    if (linearAddr < 0x3C0) {
-      uint8_t displayChar = value & 0x7F;
-      textMemory[linearAddr] = displayChar;
-      // Also write to lo-res memory for graphics mode
-      loResMemory[linearAddr] = value;
+void AppleIIVideo::glyphFor(uint8_t code, bool flashOn, int& ascii, bool& inverse) const {
+    auto upper = [](int c) { c &= 0x3F; return c < 0x20 ? c + 0x40 : c; };
+    if (code >= 0x80) {
+        inverse = false;
+        ascii = code & 0x7F;
+        if (!isIIe && ascii >= 0x60) ascii -= 0x40;  // II/II+: no lower case
+        if (ascii < 0x20) ascii += 0x40;
+        return;
     }
-    return;
-  }
-  
-  // Hi-Res Page 1 writes
- if (address >= HIRES_PAGE1_START && address < HIRES_PAGE1_END) {
-    uint16_t offset = address - HIRES_PAGE1_START;
-    if (offset < 0x2000) {
-      hiResPage1[offset] = value;
+    if (code < 0x40) {
+        inverse = true;
+        ascii = upper(code);
+        return;
     }
-    return;
-  }
-  
-  // Hi-Res Page 2 writes
-  if (address >= HIRES_PAGE2_START && address < HIRES_PAGE2_END) {
-    uint16_t offset = address - HIRES_PAGE2_START;
-    if (offset < 0x2000) {
-      hiResPage2[offset] = value;
+    if (isIIe && altChar) {
+        inverse = true;
+        // $40-$5F is MouseText on an enhanced //e; shown as inverse upper case
+        ascii = code < 0x60 ? upper(code) : code;
+        return;
     }
-    return;
-  }
+    inverse = flashOn;
+    ascii = upper(code);
 }
 
-uint8_t AppleIIVideo::readByte(uint16_t address) {
-  if (address >= TEXT_START && address < TEXT_END) {
-    uint16_t linearAddr = screenAddrToLinear(address);
-    if (linearAddr < 0x3C0) {
-      return textMemory[linearAddr];
+int AppleIIVideo::textColumns() const { return (isIIe && col80) ? 80 : 40; }
+
+static uint8_t textByte(const AppleIIMemory* mem, int row, int col, bool col80, bool p2) {
+    if (col80) {
+        uint16_t a = AppleIIVideo::textRowAddress(row, false) + (col >> 1);
+        return (col & 1) ? mem->peekMain(a) : mem->peekAux(a);
     }
-    return 0;
-  }
-  
- if (address >= HIRES_PAGE1_START && address < HIRES_PAGE1_END) {
-    uint16_t offset = address - HIRES_PAGE1_START;
-    if (offset < 0x2000) {
-      return hiResPage1[offset];
+    return mem->peekMain(AppleIIVideo::textRowAddress(row, p2) + col);
+}
+
+char AppleIIVideo::textCharAt(int row, int col) const {
+    int ascii;
+    bool inv;
+    glyphFor(textByte(mem, row, col, textColumns() == 80, displayPage2()), false, ascii, inv);
+    return (char)(ascii == 0x7F ? ' ' : ascii);
+}
+
+bool AppleIIVideo::textInverseAt(int row, int col) const {
+    int ascii;
+    bool inv;
+    glyphFor(textByte(mem, row, col, textColumns() == 80, displayPage2()), false, ascii, inv);
+    return inv;
+}
+
+void AppleIIVideo::renderTextLine(int line, bool flashOn) {
+    int row = line >> 3, cy = line & 7;
+    bool c80 = isIIe && col80;
+    bool p2 = displayPage2();
+    uint32_t fg = displayType == COLOR ? 0xFFFFFF : monoColor();
+    int cols = c80 ? 80 : 40;
+    int scale = c80 ? 1 : 2;
+    for (int col = 0; col < cols; col++) {
+        int ascii;
+        bool inverse;
+        glyphFor(textByte(mem, row, col, c80, p2), flashOn, ascii, inverse);
+        uint8_t bits = CHARSET[ascii - 0x20][cy];
+        if (inverse) bits = ~bits & 0x7F;
+        int x0 = col * 7 * scale;
+        for (int px = 0; px < 7; px++) {
+            uint32_t c = ((bits >> px) & 1) ? fg : 0;
+            for (int s = 0; s < scale; s++) putPixel(x0 + px * scale + s, line, c);
+        }
     }
-    return 0;
-  }
-  
-  if (address >= HIRES_PAGE2_START && address < HIRES_PAGE2_END) {
-    uint16_t offset = address - HIRES_PAGE2_START;
-    if (offset < 0x2000) {
-      return hiResPage2[offset];
+}
+
+// ---------------------------------------------------------------------------
+// Lo-res
+
+void AppleIIVideo::renderLoresLine(int line) {
+    int row = line >> 3;
+    uint16_t base = textRowAddress(row, displayPage2());
+    int shift = (line & 7) < 4 ? 0 : 4;
+    for (int col = 0; col < 40; col++) {
+        int color = (mem->peekMain(base + col) >> shift) & 0x0F;
+        for (int k = 0; k < 14; k++) {
+            uint32_t c;
+            if (displayType == COLOR) {
+                c = PALETTE[color];
+            } else {
+                // Monochrome monitors show the raw dot pattern
+                int bit = (k + (col & 1) * 2) & 3;
+                c = ((color >> bit) & 1) ? monoColor() : 0;
+            }
+            putPixel(col * 14 + k, line, c);
+        }
     }
-    return 0;
-  }
-  
-  return 0;
 }
 
-// ========== Color Utilities ==========
-
-void AppleIIVideo::getRGBForLoResColor(LoResColor color, double &r, double &g, double &b) {
-  switch (color) {
-    case BLACK:       r = 0.0;   g = 0.0;   b = 0.0;   break;
-    case MAGENTA:     r = 1.0;   g = 0.0;   b = 1.0;   break;
-    case DARK_BLUE:   r = 0.0;   g = 0.0;   b = 0.7;   break;
-    case PURPLE:      r = 1.0;   g = 0.0;   b = 0.7;   break;
-    case DARK_GREEN:  r = 0.0;   g = 0.5;   b = 0.0;   break;
-    case GRAY1:       r = 0.5;   g = 0.5;   b = 0.5;   break;
-    case MEDIUM_BLUE: r = 0.0;   g = 0.0;   b = 1.0;   break;
-    case LIGHT_BLUE:  r = 0.5;   g = 0.5;   b = 1.0;   break;
-    case BROWN:       r = 0.5;   g = 0.25;  b = 0.0;   break;
-    case ORANGE:      r = 1.0;   g = 0.5;   b = 0.0;   break;
-    case GRAY2:       r = 0.75;  g = 0.75;  b = 0.75;  break;
-    case PINK:        r = 1.0;   g = 0.5;   b = 0.5;   break;
-    case GREEN:       r = 0.0;   g = 1.0;   b = 0.0;   break;
-    case YELLOW:      r = 1.0;   g = 1.0;   b = 0.0;   break;
-    case AQUA:        r = 0.0;   g = 1.0;   b = 1.0;   break;
-    case WHITE:       r = 1.0;   g = 1.0;   b = 1.0;   break;
-  }
-}
-
-// ========== Display Functions ==========
-
-void AppleIIVideo::displayTextMode() {
-  if (!cr) return;
-
-  cairo_set_source_rgb(cr, 0, 0, 0);
-  cairo_paint(cr);
-
-  cairo_set_source_rgb(cr, 0.0, 1.0, 0.0);
-  cairo_select_font_face(cr, "Courier", CAIRO_FONT_SLANT_NORMAL,
-                         CAIRO_FONT_WEIGHT_NORMAL);
-  cairo_set_font_size(cr, 14);
-
-  double char_width = 8.5;
-  double line_height = 16.0;
-  double x_offset = 2;
-  double y_offset = 12;
-
-  for (int i = 0; i < 0x3C0; i++) {
-    int row = i / TEXT_WIDTH;
-    int col = i % TEXT_WIDTH;
-
-    uint8_t c = textMemory[i];
-    if (c < 32) c = ' ';
-    if (c > 126) c = c & 0x7F;
-
-    char buf[2] = {(char)c, 0};
-    double x = x_offset + (col * char_width);
-    double y = y_offset + (row * line_height);
-
-    cairo_move_to(cr, x, y);
-    cairo_show_text(cr, buf);
-  }
-}
-
-void AppleIIVideo::displayLoResMode() {
-  if (!cr) return;
-  cairo_set_source_rgb(cr, 0, 0, 0);
-  cairo_paint(cr);
-
-  double pixel_size = 2.0;  // Scale up pixels for visibility
-  
-  // Apple II Lo-Res Memory Layout:
-  // - 40 columns × 48 rows of lo-res pixels (7×4 blocks each = 280×192 display)
-  // - Stored as 40 × 24 text rows (same $0400-$07FF text memory locations)
-  // - Each byte contains 2 lo-res rows (4 bits each for color index)
-  // - Text occupies rows 20-23 of lo-res (bottom 4 of 48 rows)
-  
-  for (int loResRow = 0; loResRow < LORES_HEIGHT; loResRow++) {
-    for (int col = 0; col < LORES_WIDTH; col++) {
-      // Convert lo-res row to text memory row
-      int textMemRow = loResRow / 2;  // 0-23
-      int nibbleInByte = loResRow & 1;  // 0=lower nibble, 1=upper nibble
-      
-      // Get the actual memory address using the text memory row start table
-      static const uint16_t rowStarts[24] = {
-          0x0400, 0x0480, 0x0500, 0x0580, 0x0600, 0x0680, 0x0700, 0x0780,
-          0x0428, 0x04A8, 0x0528, 0x05A8, 0x0628, 0x06A8, 0x0728, 0x07A8,
-          0x0450, 0x04D0, 0x0550, 0x05D0, 0x0650, 0x06D0, 0x0750, 0x07D0
-      };
-      
-      uint16_t address = rowStarts[textMemRow] + col;
-      uint16_t linearIndex = address - 0x0400;
-      if (linearIndex >= 0x400) continue;
-      
-      // Read the byte and extract the appropriate nibble
-      uint8_t byte = loResMemory[linearIndex];
-      uint8_t colorIndex = nibbleInByte ? (byte >> 4) : (byte & 0x0F);
-      
-      // Get the RGB color
-      double r, g, b;
-      getRGBForLoResColor((LoResColor)colorIndex, r, g, b);
-      cairo_set_source_rgb(cr, r, g, b);
-      
-      // Each lo-res block is 7 pixels wide × 4 pixels tall
-      double x = col * 7 * pixel_size;
-      double y = loResRow * 4 * pixel_size;
-      cairo_rectangle(cr, x, y, 7 * pixel_size, 4 * pixel_size);
-      cairo_fill(cr);
+void AppleIIVideo::renderDoubleLoresLine(int line) {
+    int row = line >> 3;
+    uint16_t base = textRowAddress(row, false);
+    int shift = (line & 7) < 4 ? 0 : 4;
+    for (int col = 0; col < 40; col++) {
+        int a = (mem->peekAux(base + col) >> shift) & 0x0F;
+        a = ((a << 1) | (a >> 3)) & 0x0F;  // aux colours are stored rotated
+        int m = (mem->peekMain(base + col) >> shift) & 0x0F;
+        for (int k = 0; k < 7; k++) {
+            putPixel(col * 14 + k, line, tint(PALETTE[a]));
+            putPixel(col * 14 + 7 + k, line, tint(PALETTE[m]));
+        }
     }
-  }
 }
 
-void AppleIIVideo::displayHiResMode() {
-  if (!cr) return;
-  printf("High Res Mode\n");
+// ---------------------------------------------------------------------------
+// Hi-res
 
-  cairo_set_source_rgb(cr, 0, 0, 0);
-  cairo_paint(cr);
-
-  // Select which page to display
-  uint8_t* displayBuffer = displayPage2 ? hiResPage2 : hiResPage1;
-  
-  cairo_set_source_rgb(cr, 0.0, 1.0, 0.0);  // Green monochrome display
-  double pixel_size = 1.0;  // 1 pixel = 1 pixel (280×192 fits in window)
-  
-  // Apple II Hi-Res Memory Layout (the THREE-WAY INTERLEAVE):
-  // The 8KB hi-res memory is organized into sections that together 
-  // cover the 192-row display. Rows are interleaved across the address space:
-  //
-  // $0000-$03FF (section 0): rows 0-7
-  // $0400-$07FF (section 1): rows 64-71
-  // $0800-$0BFF (section 2): rows 128-135
-  // $0C00-$0FFF (section 3): rows 8-15
-  // $1000-$13FF (section 4): rows 72-79
-  // $1400-$17FF (section 5): rows 136-143
-  // $1600-$1BFF (section 6): rows 16-23
-  // $1800-$1FFF (section 7): rows 80-87
-  // ... pattern continues to cover all 192 rows
-  for (int addr = 0; addr < 0x2000; addr++) {
-    uint8_t byte = displayBuffer[addr];
-    
-    // Decode the address to find which row and column this byte represents
-    int section = (addr >> 10) & 0x7;      // Bits 10-12: section (0-7)
-    int offset_in_section = addr & 0x3FF; // Bits 0-9: offset within section
-    int column = offset_in_section & 0x7F;     // Bits 0-6: column (0-127)
-    int row_in_section = (offset_in_section >> 7) & 0x7; // Bits 7-9: row in section
-    
-    // Map section number to the actual starting row for that section
-    // This implements the three-way interleave
-    static const int base_rows[8] = {0, 64, 128, 8, 72, 136, 16, 80};
-    int row = base_rows[section] + row_in_section;
-    
-    if (row >= HIRES_HEIGHT) continue;
-    
-    // Only render columns 0-39 (280 pixels / 7 bits per byte)
-    if (column >= 40) continue;
-    
-    // Render this byte's 7 pixels
-    for (int bit = 0; bit < 7; bit++) {
-      if (byte & (1 << bit)) {
-        double x = (column * 7 + bit) * pixel_size;
-        double y = row * pixel_size;
-        
-        cairo_rectangle(cr, x, y, pixel_size, pixel_size);
-        cairo_fill(cr);
-      }
-    }
-  }
-}
-
-void AppleIIVideo::display() {
-  if (!cr) return;
-
-  switch (currentMode) {
-    case TEXT_MODE:
-      displayTextMode();
-      break;
-    case LORES_MODE:
-      displayLoResMode();
-      break;
-    case HIRES_MODE:
-      displayHiResMode();
-      break;
-  }
-}
-
-void AppleIIVideo::initCairo(cairo_t *cairo_ctx) {
-  cr = cairo_ctx;
-}
-
-void AppleIIVideo::clear() {
-  memset(textMemory, 0x20, sizeof(textMemory));
-  memset(loResMemory, 0, sizeof(loResMemory));
-  memset(hiResPage1, 0, sizeof(hiResPage1));
-  memset(hiResPage2, 0, sizeof(hiResPage2));
-  cursorPos = 0;
-}
-
-void AppleIIVideo::scrollUp() {
-  static const uint16_t rowStarts[24] = {
-      0x0400, 0x0480, 0x0500, 0x0580, 0x0600, 0x0680, 0x0700, 0x0780,
-      0x0428, 0x04A8, 0x0528, 0x05A8, 0x0628, 0x06A8, 0x0728, 0x07A8,
-      0x0450, 0x04D0, 0x0550, 0x05D0, 0x0650, 0x06D0, 0x0750, 0x07D0};
-
-  for (int page = 0; page < 3; page++) {
-    uint16_t pageBase = 0x0400 + (page * 0x100);
-
-    for (int rowInPage = 0; rowInPage < 3; rowInPage++) {
-      uint16_t currentRowOffset = pageBase + (rowInPage * 0x80);
-      uint16_t nextRowOffset = pageBase + ((rowInPage + 1) * 0x80);
-
-      memcpy((uint8_t *)textMemory + currentRowOffset,
-             (uint8_t *)textMemory + nextRowOffset, 0x28);
+void AppleIIVideo::renderHiresLine(int line) {
+    uint16_t base = hiresRowAddress(line, displayPage2());
+    uint8_t bits[282] = {0};  // padded by one on each side
+    uint8_t hb[282] = {0};
+    for (int col = 0; col < 40; col++) {
+        uint8_t b = mem->peekMain(base + col);
+        for (int bit = 0; bit < 7; bit++) {
+            bits[1 + col * 7 + bit] = (b >> bit) & 1;
+            hb[1 + col * 7 + bit] = b >> 7;
+        }
     }
 
-    uint16_t lastRowOffset = pageBase + (3 * 0x80);
-    memset((uint8_t *)textMemory + lastRowOffset, 0x20, 0x28);
-  }
+    if (displayType != COLOR) {
+        // 560-dot monochrome with the half-dot delay of the high bit
+        uint8_t dots[562] = {0};
+        for (int x = 0; x < 280; x++) {
+            if (bits[x + 1]) {
+                int d = x * 2 + hb[x + 1];
+                dots[d] = dots[d + 1] = 1;
+            }
+        }
+        uint32_t fg = monoColor();
+        for (int d = 0; d < 560; d++) putPixel(d, line, dots[d] ? fg : 0);
+        return;
+    }
 
-  cursorPos = rowStarts[23];
+    auto hcolor = [&](int x) {  // x is 0-based pixel position
+        bool odd = x & 1;
+        if (hb[x + 1]) return odd ? HGR_ORANGE : HGR_BLUE;
+        return odd ? HGR_GREEN : HGR_VIOLET;
+    };
+    for (int x = 0; x < 280; x++) {
+        bool on = bits[x + 1], left = bits[x], right = bits[x + 2];
+        int color;
+        if (on)
+            color = (left || right) ? 15 : hcolor(x);
+        else
+            color = (left && right) ? hcolor(x - 1) : 0;
+        uint32_t c = PALETTE[color];
+        putPixel(x * 2, line, c);
+        putPixel(x * 2 + 1, line, c);
+    }
+}
+
+void AppleIIVideo::renderDoubleHiresLine(int line) {
+    uint16_t base = hiresRowAddress(line, false);
+    uint8_t dots[560];
+    for (int col = 0; col < 40; col++) {
+        uint8_t a = mem->peekAux(base + col);
+        uint8_t m = mem->peekMain(base + col);
+        for (int bit = 0; bit < 7; bit++) {
+            dots[col * 14 + bit] = (a >> bit) & 1;
+            dots[col * 14 + 7 + bit] = (m >> bit) & 1;
+        }
+    }
+    if (displayType != COLOR) {
+        uint32_t fg = monoColor();
+        for (int d = 0; d < 560; d++) putPixel(d, line, dots[d] ? fg : 0);
+        return;
+    }
+    for (int g = 0; g < 140; g++) {
+        int c = dots[g * 4] | (dots[g * 4 + 1] << 1) | (dots[g * 4 + 2] << 2) | (dots[g * 4 + 3] << 3);
+        for (int k = 0; k < 4; k++) putPixel(g * 4 + k, line, PALETTE[c]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+void AppleIIVideo::render(uint64_t frameCount) {
+    bool flashOn = (frameCount / 16) & 1;
+    bool doubleRes = isIIe && col80 && dhires;
+    for (int line = 0; line < 192; line++) {
+        bool textLine = text || (mixed && line >= 160);
+        if (textLine)
+            renderTextLine(line, flashOn);
+        else if (hires)
+            doubleRes ? renderDoubleHiresLine(line) : renderHiresLine(line);
+        else
+            doubleRes ? renderDoubleLoresLine(line) : renderLoresLine(line);
+    }
 }
 
 // ========== AppleIIKeyboard ==========
 
-AppleIIKeyboard::AppleIIKeyboard() : lastKey(0), keyWaiting(false) {}
-
-uint8_t AppleIIKeyboard::readKeyboard() { 
-  return lastKey; 
-}
-
-void AppleIIKeyboard::strobeKeyboard() {
-  lastKey = lastKey & 0x7F;
-  keyWaiting = false;
-  debugLog << "Keyboard strobe: key cleared\n";
-  debugLog.flush();
-}
-
 void AppleIIKeyboard::injectKey(uint8_t key) {
-  if (key == '\n' || key == '\r') {
-    key = '\r';
-  }
-
-  lastKey = key | 0x80;
-  keyWaiting = true;
-  /*debugLog << "Key injected: $" << std::hex << (int)lastKey << std::dec
-           << " ('" << (char)(key & 0x7F) << "')\n";
-  debugLog.flush(); */
-}
-
-void AppleIIKeyboard::checkForInput() {
-  // Input handled by GTK or ncurses
+    if (key == '\n') key = '\r';
+    latch = key | 0x80;
+    waiting = false;
 }

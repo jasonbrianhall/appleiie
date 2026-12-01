@@ -1,27 +1,18 @@
 #include "disk.h"
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
-#include <cstdlib>
-#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <unistd.h>
 
-// GCR encoding: 4-bit value -> 8-bit GCR
-const uint8_t DiskII::GCR_ENCODING_TABLE[64] = {
-    0x96, 0x97, 0x9A, 0x9B, 0x9D, 0x9E, 0x9F, 0xA6,
-    0xA7, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB2, 0xB3,
-    0xB4, 0xB5, 0xB6, 0xB7, 0xB9, 0xBA, 0xBB, 0xBC,
-    0xBD, 0xBE, 0xBF, 0xCB, 0xCD, 0xCE, 0xCF, 0xD3,
-    0xD6, 0xD7, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE,
-    0xDF, 0xE5, 0xE6, 0xE7, 0xE9, 0xEA, 0xEB, 0xEC,
-    0xED, 0xEE, 0xEF, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6,
-    0xF7, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
-};
-
-// Boot ROM for PR#6 - Disk II controller (loaded at $C600)
-const uint8_t DiskII::DISK_BOOT_ROM[256] = {
+// Disk II 16-sector boot ROM (P5, 341-0027), mapped at $C600-$C6FF
+const uint8_t DiskII::BOOT_ROM[256] = {
     0xA2,0x20,0xA0,0x00,0xA2,0x03,0x86,0x3C,0x8A,0x0A,0x24,0x3C,0xF0,0x10,0x05,0x3C,
     0x49,0xFF,0x29,0x7E,0xB0,0x08,0x4A,0xD0,0xFB,0x98,0x9D,0x56,0x03,0xC8,0xE8,0x10,
     0xE5,0x20,0x58,0xFF,0xBA,0xBD,0x00,0x01,0x0A,0x0A,0x0A,0x0A,0x85,0x2B,0xAA,0xBD,
     0x8E,0xC0,0xBD,0x8C,0xC0,0xBD,0x8A,0xC0,0xBD,0x89,0xC0,0xA0,0x50,0xBD,0x80,0xC0,
-    0x98,0x29,0x03,0x0A,0x05,0x2B,0xAA,0xBD,0x81,0xC0,0xA9,0x56,0xA9,0x00,0xEA,0x88,
+    0x98,0x29,0x03,0x0A,0x05,0x2B,0xAA,0xBD,0x81,0xC0,0xA9,0x56,0x20,0xA8,0xFC,0x88,
     0x10,0xEB,0x85,0x26,0x85,0x3D,0x85,0x41,0xA9,0x08,0x85,0x27,0x18,0x08,0xBD,0x8C,
     0xC0,0x10,0xFB,0x49,0xD5,0xD0,0xF7,0xBD,0x8C,0xC0,0x10,0xFB,0xC9,0xAA,0xD0,0xF3,
     0xEA,0xBD,0x8C,0xC0,0x10,0xFB,0xC9,0x96,0xF0,0x09,0x28,0x90,0xDF,0x49,0xAD,0xF0,
@@ -35,422 +26,339 @@ const uint8_t DiskII::DISK_BOOT_ROM[256] = {
     0x3D,0xCD,0x00,0x08,0xA6,0x2B,0x90,0xDB,0x4C,0x01,0x08,0x00,0x00,0x00,0x00,0x00,
 };
 
-// DOS 3.3 physical -> logical sector mapping
-const int DiskII::GCR_LOGICAL_DOS33_SECTOR[16] = {
-    0x0, 0x7, 0xE, 0x6, 0xD, 0x5, 0xC, 0x4,
-    0xB, 0x3, 0xA, 0x2, 0x9, 0x1, 0x8, 0xF
+// 6-and-2 write translate table
+static const uint8_t GCR62[64] = {
+    0x96, 0x97, 0x9A, 0x9B, 0x9D, 0x9E, 0x9F, 0xA6, 0xA7, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF, 0xB2, 0xB3,
+    0xB4, 0xB5, 0xB6, 0xB7, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xCB, 0xCD, 0xCE, 0xCF, 0xD3,
+    0xD6, 0xD7, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE5, 0xE6, 0xE7, 0xE9, 0xEA, 0xEB, 0xEC,
+    0xED, 0xEE, 0xEF, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF,
 };
 
-// ProDOS physical -> logical sector mapping
-const int DiskII::GCR_LOGICAL_PRODOS_SECTOR[16] = {
-    0x0, 0x8, 0x1, 0x9, 0x2, 0xA, 0x3, 0xB,
-    0x4, 0xC, 0x5, 0xD, 0x6, 0xE, 0x7, 0xF
-};
+// Physical sector -> sector index within the image file's track
+static const int DOS_ORDER[16] = {0x0, 0x7, 0xE, 0x6, 0xD, 0x5, 0xC, 0x4,
+                                  0xB, 0x3, 0xA, 0x2, 0x9, 0x1, 0x8, 0xF};
+static const int PRODOS_ORDER[16] = {0x0, 0x8, 0x1, 0x9, 0x2, 0xA, 0x3, 0xB,
+                                     0x4, 0xC, 0x5, 0xD, 0x6, 0xE, 0x7, 0xF};
 
-const int DiskII::GCR_SWAP_BIT[4] = {0, 2, 1, 3};
+static const uint8_t FLIP2[4] = {0, 2, 1, 3};
+static const int VOLUME = 254;
 
-DiskII::DiskII() 
-    : currentDrive(0), phases(0), motorOn(false), currPhysTrack(0), 
-      currNibble(0), latchData(0), writeMode(false), loadMode(false), driveSpin(0) {
-    
-    for (int i = 0; i < NUM_DRIVES; i++) {
-        diskData[i] = nullptr;
-        diskTracks[i] = 0;
-        writeProtected[i] = true;
-    }
-}
+DiskII::DiskII() {}
 
-DiskII::~DiskII() {
-    for (int i = 0; i < NUM_DRIVES; i++) {
-        if (diskData[i]) {
-            delete[] diskData[i];
-            diskData[i] = nullptr;
+DiskII::~DiskII() { flushAll(); }
+
+// ---------------------------------------------------------------------------
+// Image <-> nibble conversion
+
+void DiskII::nibblizeTrack(const uint8_t* sectors, uint8_t* out, int track, ImageFormat fmt) {
+    const int* order = fmt == FORMAT_PRODOS ? PRODOS_ORDER : DOS_ORDER;
+    int pos = 0;
+    auto put = [&](uint8_t b) { if (pos < NIB_TRACK_BYTES) out[pos++] = b; };
+    auto put44 = [&](uint8_t v) { put((v >> 1) | 0xAA); put(v | 0xAA); };
+
+    // 16 sectors of ~363 nibbles leave ~848 nibbles of gap per track
+    const int gap1 = 48, gap2 = 6, gap3 = 27;
+    for (int i = 0; i < gap1; i++) put(0xFF);
+
+    for (int phys = 0; phys < SECTORS; phys++) {
+        // Address field
+        put(0xD5); put(0xAA); put(0x96);
+        put44(VOLUME); put44(track); put44(phys); put44(VOLUME ^ track ^ phys);
+        put(0xDE); put(0xAA); put(0xEB);
+        for (int i = 0; i < gap2; i++) put(0xFF);
+
+        // Data field (6-and-2 encoded)
+        const uint8_t* data = sectors + order[phys] * 256;
+        uint8_t buf[342];
+        for (int i = 0; i < 86; i++) {
+            uint8_t v = FLIP2[data[i] & 3] | (FLIP2[data[i + 86] & 3] << 2);
+            if (i + 172 < 256) v |= FLIP2[data[i + 172] & 3] << 4;
+            buf[i] = v;
         }
+        for (int i = 0; i < 256; i++) buf[86 + i] = data[i] >> 2;
+
+        put(0xD5); put(0xAA); put(0xAD);
+        uint8_t prev = 0;
+        for (int i = 0; i < 342; i++) {
+            put(GCR62[buf[i] ^ prev]);
+            prev = buf[i];
+        }
+        put(GCR62[prev]);
+        put(0xDE); put(0xAA); put(0xEB);
+        for (int i = 0; i < gap3; i++) put(0xFF);
     }
+    while (pos < NIB_TRACK_BYTES) out[pos++] = 0xFF;
 }
 
-bool DiskII::loadDisk(int drive, const std::string& filename) {
-    if (drive < 0 || drive >= NUM_DRIVES) {
-        return false;
+bool DiskII::denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, ImageFormat fmt) {
+    static int8_t decode[256];
+    static bool init = false;
+    if (!init) {
+        memset(decode, -1, sizeof(decode));
+        for (int i = 0; i < 64; i++) decode[GCR62[i]] = (int8_t)i;
+        init = true;
     }
-    
-    // Free existing disk
-    if (diskData[drive]) {
-        delete[] diskData[drive];
-        diskData[drive] = nullptr;
+    const int* order = fmt == FORMAT_PRODOS ? PRODOS_ORDER : DOS_ORDER;
+    const int N = NIB_TRACK_BYTES;
+    auto at = [&](int i) { return nib[((i % N) + N) % N]; };
+    auto dec44 = [&](int i) { return (uint8_t)(((at(i) << 1) | 1) & at(i + 1)); };
+
+    bool found[SECTORS] = {false};
+    int foundCount = 0;
+    for (int i = 0; i < N; i++) {
+        if (at(i) != 0xD5 || at(i + 1) != 0xAA || at(i + 2) != 0x96) continue;
+        uint8_t vol = dec44(i + 3), trk = dec44(i + 5), sec = dec44(i + 7), chk = dec44(i + 9);
+        if ((vol ^ trk ^ sec) != chk || sec >= SECTORS || trk != track) continue;
+
+        // Find the data field that follows
+        int d = -1;
+        for (int j = i + 11; j < i + 11 + 64; j++) {
+            if (at(j) == 0xD5 && at(j + 1) == 0xAA && at(j + 2) == 0xAD) { d = j + 3; break; }
+            if (at(j) == 0xD5 && at(j + 1) == 0xAA && at(j + 2) == 0x96) break;
+        }
+        if (d < 0) continue;
+
+        uint8_t buf[342];
+        uint8_t prev = 0;
+        bool ok = true;
+        for (int k = 0; k < 342; k++) {
+            int v = decode[at(d + k)];
+            if (v < 0) { ok = false; break; }
+            buf[k] = prev ^ (uint8_t)v;
+            prev = buf[k];
+        }
+        if (!ok) continue;
+        int c = decode[at(d + 342)];
+        if (c < 0 || (uint8_t)c != prev) continue;
+
+        uint8_t* data = sectors + order[sec] * 256;
+        for (int k = 0; k < 256; k++) {
+            uint8_t two = buf[k % 86] >> (2 * (k / 86));
+            data[k] = (buf[86 + k] << 2) | FLIP2[two & 3];
+        }
+        if (!found[sec]) { found[sec] = true; foundCount++; }
+        i = d + 342;
     }
-    
+    return foundCount == SECTORS;
+}
+
+// ---------------------------------------------------------------------------
+// Disk insertion / saving
+
+static std::string lowerExt(const std::string& path) {
+    size_t dot = path.find_last_of('.');
+    if (dot == std::string::npos) return "";
+    std::string e = path.substr(dot + 1);
+    std::transform(e.begin(), e.end(), e.begin(), ::tolower);
+    return e;
+}
+
+bool DiskII::loadDisk(int d, const std::string& filename, bool writeProtect) {
+    if (d < 0 || d >= NUM_DRIVES) return false;
+
     std::ifstream file(filename, std::ios::binary);
-    if (!file.is_open()) {
-        printf("Failed to open disk image: %s\n", filename.c_str());
+    if (!file) {
+        fprintf(stderr, "Failed to open disk image: %s\n", filename.c_str());
         return false;
     }
-    
-    // Determine if DOS or ProDOS by filename
-    bool isDos33 = (filename.find(".dsk") != std::string::npos);
-    
-    // Read file size
-    file.seekg(0, std::ios::end);
-    size_t fileSize = file.tellg();
-    file.seekg(0, std::ios::beg);
-    
-    // Allocate storage for raw nibbles
-    // Each track is RAW_TRACK_BYTES, 35 tracks standard
-    int numTracks = DOS_NUM_TRACKS;
-    diskData[drive] = new uint8_t[numTracks * RAW_TRACK_BYTES];
-    diskTracks[drive] = numTracks;
-    
-    uint8_t track[DOS_TRACK_BYTES];
-    
-    // Read tracks and convert to nibbles
-    for (int trackNum = 0; trackNum < numTracks; trackNum++) {
-        if (file.read((char*)track, DOS_TRACK_BYTES).fail()) {
-            printf("Failed reading track %d\n", trackNum);
-            delete[] diskData[drive];
-            diskData[drive] = nullptr;
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    file.close();
+
+    std::string ext = lowerExt(filename);
+    ImageFormat fmt;
+    int tracks;
+    if (ext == "nib" || (data.size() % NIB_TRACK_BYTES == 0 && data.size() / NIB_TRACK_BYTES >= 35 &&
+                         data.size() % SECTOR_TRACK_BYTES != 0)) {
+        fmt = FORMAT_NIB;
+        tracks = (int)(data.size() / NIB_TRACK_BYTES);
+    } else {
+        if (data.size() % SECTOR_TRACK_BYTES != 0) {
+            fprintf(stderr, "Unsupported disk image size (%zu bytes): %s\n", data.size(), filename.c_str());
             return false;
         }
-        
-        // Convert sector format to nibbles
-        uint8_t* nibblePtr = diskData[drive] + (trackNum * RAW_TRACK_BYTES);
-        trackToNibbles(track, nibblePtr, 254, trackNum, isDos33);
+        tracks = (int)(data.size() / SECTOR_TRACK_BYTES);
+        if (ext == "po") {
+            fmt = FORMAT_PRODOS;
+        } else if (ext == "do") {
+            fmt = FORMAT_DOS;
+        } else {
+            // .dsk can be either order: look for a ProDOS volume directory
+            // header in block 2 as it would appear in a ProDOS-ordered file.
+            bool prodosOrder = data.size() > 0x405 && data[0x400] == 0 && data[0x401] == 0 &&
+                               (data[0x404] & 0xF0) == 0xF0 && (data[0x404] & 0x0F) != 0 &&
+                               data[0x405] >= 'A' && data[0x405] <= 'Z';
+            fmt = prodosOrder ? FORMAT_PRODOS : FORMAT_DOS;
+        }
     }
-    
-    file.close();
-    writeProtected[drive] = true;  // For now, always write-protected
-    
-    printf("Loaded disk drive %d: %d tracks\n", drive, numTracks);
+    if (tracks < 35 || tracks > MAX_TRACKS) {
+        fprintf(stderr, "Unsupported track count (%d): %s\n", tracks, filename.c_str());
+        return false;
+    }
+
+    flush(d);
+    Drive& drv = drives[d];
+    drv = Drive();
+    drv.path = filename;
+    drv.format = fmt;
+    drv.numTracks = tracks;
+    drv.image = data;
+    drv.nibbles.assign((size_t)tracks * NIB_TRACK_BYTES, 0xFF);
+    if (fmt == FORMAT_NIB) {
+        drv.nibbles = data;
+    } else {
+        for (int t = 0; t < tracks; t++)
+            nibblizeTrack(&data[(size_t)t * SECTOR_TRACK_BYTES], &drv.nibbles[(size_t)t * NIB_TRACK_BYTES], t, fmt);
+    }
+    drv.writeProtected = writeProtect || access(filename.c_str(), W_OK) != 0;
+    drv.loaded = true;
+    everLoaded = true;
+
+    static const char* names[] = {"DOS 3.3 order", "ProDOS order", "nibble"};
+    printf("Drive %d: %s (%d tracks, %s%s)\n", d + 1, filename.c_str(), tracks, names[fmt],
+           drv.writeProtected ? ", write-protected" : "");
     return true;
 }
 
-uint8_t DiskII::ioRead(uint16_t address) {
-    printf("IO Read Address Before is %x\n", address);
+bool DiskII::flush(int d) {
+    Drive& drv = drives[d];
+    if (!drv.loaded || !drv.dirty) return true;
+    drv.dirty = false;
+    if (drv.writeProtected) return true;
 
-    address &= 0x0F;
-    printf("IO Read Address After is %x\n", address);
-    switch (address) {
-        case 0x0:
-        case 0x1:
-        case 0x2:
-        case 0x3:
-        case 0x4:
-        case 0x5:
-        case 0x6:
-        case 0x7:
-            setPhase(address);
-            break;
-            
-        case 0x8:
-            motorOn = false;
-            break;
-            
-        case 0x9:
-            motorOn = true;
-            break;
-            
-        case 0xa:
-            setDrive(0);
-            break;
-            
-        case 0xb:
-            setDrive(1);
-            break;
-            
-        case 0xc:
-            ioLatchC();
-            break;
-            
-        case 0xd:
-            loadMode = true;
-            if (motorOn && !writeMode && writeProtected[currentDrive]) {
-                latchData |= 0x80;  // Set write-protect bit
-            }
-            break;
-            
-        case 0xe:
-            writeMode = false;
-            break;
-            
-        case 0xf:
-            writeMode = true;
-            break;
-    }
-    
-    // Only even addresses return the latch
-    printf("Returned %x\n", ((address & 1) == 0) ? latchData : (rand() & 0xFF));
-    return ((address & 1) == 0) ? latchData : (rand() & 0xFF);
-}
-
-void DiskII::ioWrite(uint16_t address, uint8_t value) {
-    address &= 0x0F;
-    
-    switch (address) {
-        case 0x0:
-        case 0x1:
-        case 0x2:
-        case 0x3:
-        case 0x4:
-        case 0x5:
-        case 0x6:
-        case 0x7:
-            setPhase(address);
-            break;
-            
-        case 0x8:
-            motorOn = false;
-            break;
-            
-        case 0x9:
-            motorOn = true;
-            break;
-            
-        case 0xa:
-            setDrive(0);
-            break;
-            
-        case 0xb:
-            setDrive(1);
-            break;
-            
-        case 0xc:
-            ioLatchC();
-            break;
-            
-        case 0xd:
-            loadMode = true;
-            break;
-            
-        case 0xe:
-            writeMode = false;
-            break;
-            
-        case 0xf:
-            writeMode = true;
-            break;
-    }
-    
-    // Write latch for disk data
-    if (motorOn && writeMode && loadMode) {
-        latchData = value;
-    }
-}
-
-uint8_t DiskII::readROM(uint16_t address) const {
-    // PR#6 loads the Disk II controller ROM from $C600-$C6FF
-    // Address should be in the range $C600-$C6FF
-    if (address >= ROM_BASE && address < ROM_BASE + ROM_SIZE) {
-        //printf("Returning ROM %x %x\n", address, DISK_BOOT_ROM[address - ROM_BASE]);
-        return DISK_BOOT_ROM[address - ROM_BASE];
-    }
-    printf("This should never happen\n");
-    return 0x00;  // Default return if out of range
-}
-
-void DiskII::setPhase(uint16_t address) {
-    int phase = (address >> 1) & 3;
-    int phaseBit = (1 << phase);
-    
-    if ((address & 1) != 0) {
-        // Phase on
-        phases |= phaseBit;
+    if (drv.format == FORMAT_NIB) {
+        drv.image = drv.nibbles;
     } else {
-        // Phase off
-        phases &= ~phaseBit;
-    }
-    
-    // Check for stepping
-    int direction = 0;
-    if ((phases & (1 << ((currPhysTrack + 1) & 3))) != 0)
-        direction += 1;
-    if ((phases & (1 << ((currPhysTrack + 3) & 3))) != 0)
-        direction -= 1;
-    
-    // Apply step
-    if (direction != 0) {
-        currPhysTrack += direction;
-        if (currPhysTrack < 0)
-            currPhysTrack = 0;
-        else if (currPhysTrack > MAX_PHYS_TRACK)
-            currPhysTrack = MAX_PHYS_TRACK;
-        currNibble = 0;  // Reset position on track change
-    }
-}
-
-void DiskII::setDrive(int newDrive) {
-    if (newDrive >= 0 && newDrive < NUM_DRIVES) {
-        currentDrive = newDrive;
-    }
-}
-
-void DiskII::ioLatchC() {
-    loadMode = false;
-    
-    if (!writeMode) {
-        // Read mode
-        if (!motorOn) {
-            // Hack: fool RWTS drive spin check (usually at $BD34)
-            driveSpin = (driveSpin + 1) & 0xF;
-            if (driveSpin == 0) {
-                latchData = 0x7F;
+        for (int t = 0; t < drv.numTracks; t++) {
+            uint8_t* sectors = &drv.image[(size_t)t * SECTOR_TRACK_BYTES];
+            if (!denibblizeTrack(&drv.nibbles[(size_t)t * NIB_TRACK_BYTES], sectors, t, drv.format)) {
+                // Sectors that could not be decoded keep their previous contents.
             }
-            // else: latchData keeps its previous value
-        } else if (diskData[currentDrive]) {
-            // Read data from disk
-            int trackNum = currPhysTrack >> 1;
-            if (trackNum >= diskTracks[currentDrive]) {
-                latchData = 0x7F;
-            } else {
-                uint8_t* track = diskData[currentDrive] + (trackNum * RAW_TRACK_BYTES);
-                latchData = track[currNibble];
-                
-                // Skip invalid nibbles (0x7F padding)
-                if (latchData == 0x7F) {
-                    int count = RAW_TRACK_BYTES / 16;
-                    do {
-                        currNibble++;
-                        if (currNibble >= RAW_TRACK_BYTES)
-                            currNibble = 0;
-                        latchData = track[currNibble];
-                    } while (latchData == 0x7F && --count > 0);
-                }
-            }
-        } else {
-            latchData = 0x7F;
-        }
-    } else {
-        // Write mode: store data to disk
-        int trackNum = currPhysTrack >> 1;
-        if (trackNum < diskTracks[currentDrive] && diskData[currentDrive]) {
-            uint8_t* track = diskData[currentDrive] + (trackNum * RAW_TRACK_BYTES);
-            track[currNibble] = latchData;
         }
     }
-    
-    // Always increment position
-    currNibble++;
-    if (currNibble >= RAW_TRACK_BYTES)
-        currNibble = 0;
+    std::ofstream out(drv.path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        fprintf(stderr, "Failed to save disk image: %s\n", drv.path.c_str());
+        return false;
+    }
+    out.write((const char*)drv.image.data(), drv.image.size());
+    return (bool)out;
 }
 
-void DiskII::writeNibbles(uint8_t value, int length) {
-    while (length > 0 && gcrNibblesPos < RAW_TRACK_BYTES) {
-        gcrNibbles[gcrNibblesPos++] = value;
-        length--;
+void DiskII::flushAll() {
+    for (int d = 0; d < NUM_DRIVES; d++) flush(d);
+}
+
+void DiskII::eject(int d) {
+    if (d < 0 || d >= NUM_DRIVES) return;
+    flush(d);
+    int ht = drives[d].halfTrack;
+    drives[d] = Drive();
+    drives[d].halfTrack = ht;
+}
+
+// ---------------------------------------------------------------------------
+// Controller
+
+void DiskII::setPhase(int phase, bool on) {
+    if (on) phases |= (1 << phase);
+    else phases &= ~(1 << phase);
+
+    // Head moves toward an energised magnet adjacent to its current position
+    Drive& drv = drives[curDrive];
+    int ht = drv.halfTrack;
+    int dir = 0;
+    if (phases & (1 << ((ht + 1) & 3))) dir += 1;
+    if (phases & (1 << ((ht + 3) & 3))) dir -= 1;
+    if (dir) {
+        ht += dir;
+        ht = std::max(0, std::min(ht, MAX_TRACKS * 2 - 1));
+        drv.halfTrack = ht;
     }
 }
 
-void DiskII::writeSync(int length) {
-    writeNibbles(0xff, length);
+uint8_t DiskII::readNibble() {
+    Drive& drv = drives[curDrive];
+    if (!isMotorOn()) return latch;
+    int track = drv.halfTrack / 2;
+    if (!drv.loaded || track >= drv.numTracks) {
+        noise = noise * 1103515245 + 12345;
+        latch = (noise >> 16) & 0x7F;  // no disk: random bits, never a valid nibble
+        return latch;
+    }
+    // Between complete nibbles the real latch holds a partially shifted-in
+    // value with bit 7 clear. Software polls with LDA/BPL so it skips these,
+    // and DOS's "is the drive spinning?" check sees the latch changing even
+    // inside runs of identical sync bytes.
+    if (latchFull) {
+        latchFull = false;
+        latch >>= 1;
+        return latch;
+    }
+    latch = drv.nibbles[(size_t)track * NIB_TRACK_BYTES + drv.nibblePos];
+    drv.nibblePos = (drv.nibblePos + 1) % NIB_TRACK_BYTES;
+    latchFull = true;
+    return latch;
 }
 
-void DiskII::encode44(uint8_t value) {
-    if (gcrNibblesPos + 1 < RAW_TRACK_BYTES) {
-        gcrNibbles[gcrNibblesPos++] = ((value >> 1) | 0xaa);
-        gcrNibbles[gcrNibblesPos++] = (value | 0xaa);
+void DiskII::writeNibble(uint8_t value) {
+    Drive& drv = drives[curDrive];
+    if (!isMotorOn() || !drv.loaded) return;
+    int track = drv.halfTrack / 2;
+    if (track >= drv.numTracks) return;
+    if (!drv.writeProtected) {
+        drv.nibbles[(size_t)track * NIB_TRACK_BYTES + drv.nibblePos] = value;
+        drv.dirty = true;
+    }
+    drv.nibblePos = (drv.nibblePos + 1) % NIB_TRACK_BYTES;
+}
+
+void DiskII::updateMotor() {
+    if (motorOn && motorOffCycle && now() >= motorOffCycle) {
+        motorOn = false;
+        motorOffCycle = 0;
+        flushAll();  // persist writes when the drive stops
     }
 }
 
-void DiskII::encode62(const uint8_t* track, int offset) {
-    // 86 * 3 = 258 bytes
-    gcrBuffer2[0] = GCR_SWAP_BIT[track[offset + 1] & 0x03];
-    gcrBuffer2[1] = GCR_SWAP_BIT[track[offset] & 0x03];
-    
-    // Extract 6-bit values and 2-bit remainders
-    for (int i = 255, j = 2; i >= 0; i--, j = (j == 85) ? 0 : j + 1) {
-        gcrBuffer2[j] = ((gcrBuffer2[j] << 2) | GCR_SWAP_BIT[track[offset + i] & 0x03]);
-        gcrBuffer[i] = (track[offset + i] >> 2);
+uint8_t DiskII::io(uint8_t off, bool isWrite, uint8_t value) {
+    updateMotor();
+    switch (off) {
+    case 0x0: case 0x1: case 0x2: case 0x3:
+    case 0x4: case 0x5: case 0x6: case 0x7:
+        setPhase(off >> 1, off & 1);
+        break;
+    case 0x8:
+        // A real drive keeps spinning for about a second after power is removed
+        if (motorOn && motorOffCycle == 0) motorOffCycle = now() + 1000000;
+        break;
+    case 0x9: motorOn = true; motorOffCycle = 0; break;
+    case 0xA: curDrive = 0; break;
+    case 0xB: curDrive = 1; break;
+    case 0xC: q6 = false; break;
+    case 0xD: q6 = true; break;
+    case 0xE: q7 = false; break;
+    case 0xF: q7 = true; break;
     }
-    
-    // Mask to 6 bits
-    for (int i = 0; i < 86; i++) {
-        gcrBuffer2[i] &= 0x3f;
-    }
-}
 
-void DiskII::writeAddressField(int volumeNum, int trackNum, int sectorNum) {
-    if (gcrNibblesPos + 14 >= RAW_TRACK_BYTES) return;
-    
-    // Address field prologue
-    gcrNibbles[gcrNibblesPos++] = 0xd5;
-    gcrNibbles[gcrNibblesPos++] = 0xaa;
-    gcrNibbles[gcrNibblesPos++] = 0x96;
-    
-    // Write volume, track, sector, checksum with 4-4 encoding
-    encode44(volumeNum);
-    encode44(trackNum);
-    encode44(sectorNum);
-    encode44(volumeNum ^ trackNum ^ sectorNum);
-    
-    // Epilogue
-    gcrNibbles[gcrNibblesPos++] = 0xde;
-    gcrNibbles[gcrNibblesPos++] = 0xaa;
-    gcrNibbles[gcrNibblesPos++] = 0xeb;
-}
+    if (isWrite && q6 && q7 && (off & 1)) {
+        latch = value;  // load data register for writing
+        return 0;
+    }
 
-void DiskII::writeDataField() {
-    if (gcrNibblesPos + 350 >= RAW_TRACK_BYTES) return;
-    
-    uint8_t last = 0;
-    uint8_t checksum;
-    
-    // Data field prologue
-    gcrNibbles[gcrNibblesPos++] = 0xd5;
-    gcrNibbles[gcrNibblesPos++] = 0xaa;
-    gcrNibbles[gcrNibblesPos++] = 0xad;
-    
-    // Write 6-2 encoded data
-    for (int i = 0x55; i >= 0; i--) {
-        checksum = last ^ gcrBuffer2[i];
-        gcrNibbles[gcrNibblesPos++] = GCR_ENCODING_TABLE[checksum];
-        last = gcrBuffer2[i];
+    if (off == 0xC) {
+        if (q7) {
+            writeNibble(latch);
+            return latch;
+        }
+        return readNibble();
     }
-    
-    for (int i = 0; i < 256; i++) {
-        checksum = last ^ gcrBuffer[i];
-        gcrNibbles[gcrNibblesPos++] = GCR_ENCODING_TABLE[checksum];
-        last = gcrBuffer[i];
+    if (!(off & 1)) {
+        if (q6 && !q7) {
+            // Sense write protect: bit 7 set when protected
+            const Drive& drv = drives[curDrive];
+            return (drv.writeProtected ? 0x80 : 0x00) | (latch & 0x7F);
+        }
+        return latch;
     }
-    
-    // Write checksum
-    gcrNibbles[gcrNibblesPos++] = GCR_ENCODING_TABLE[last];
-    
-    // Epilogue
-    gcrNibbles[gcrNibblesPos++] = 0xde;
-    gcrNibbles[gcrNibblesPos++] = 0xaa;
-    gcrNibbles[gcrNibblesPos++] = 0xeb;
-}
-
-void DiskII::trackToNibbles(const uint8_t* track, uint8_t* nibbles, 
-                            int volumeNum, int trackNum, bool dos33) {
-    // Use the provided nibbles buffer directly
-    memset(nibbles, 0, RAW_TRACK_BYTES);
-    gcrNibblesPos = 0;
-    
-    const int* logicalSector = dos33 ? GCR_LOGICAL_DOS33_SECTOR : GCR_LOGICAL_PRODOS_SECTOR;
-    
-    // Process all 16 sectors
-    for (int sectorNum = 0; sectorNum < DOS_NUM_SECTORS; sectorNum++) {
-        // Encode sector data (6-2 encoding)
-        encode62(track, logicalSector[sectorNum] << 8);
-        
-        // Write sync bytes
-        writeSync(12);
-        
-        // Write address field
-        writeAddressField(volumeNum, trackNum, sectorNum);
-        
-        // Sync between address and data
-        writeSync(8);
-        
-        // Write data field
-        writeDataField();
-    }
-    
-    // Pad remaining space with invalid nibbles
-    while (gcrNibblesPos < RAW_TRACK_BYTES) {
-        nibbles[gcrNibblesPos++] = 0x7F;
-    }
-    
-    // Copy to persistent member for write operations
-    memcpy(gcrNibbles, nibbles, RAW_TRACK_BYTES);
+    return 0;
 }

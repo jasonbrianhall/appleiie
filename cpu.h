@@ -3,30 +3,29 @@
 
 #include <cstdint>
 #include <cstring>
-#include "ppu.h"
-#include "disk.h"
 
+class AppleIIMemory;
+
+// MOS 6502 / WDC 65C02 core.  All memory traffic goes through AppleIIMemory
+// so that soft switches, bank switching and peripheral I/O work.
 class CPU6502 {
 public:
     uint8_t regA, regX, regY, regSP;
     uint16_t regPC;
     uint8_t regP;
-    uint8_t ram[65536];
     uint64_t totalCycles;
 
-    AppleIIVideo* video;
-    AppleIIKeyboard* keyboard;
-    DiskII* diskController;
+    AppleIIMemory* mem;
+
+    // true = 65C02 (enhanced //e), false = NMOS 6502 (II, II+, unenhanced //e)
+    bool is65C02 = false;
 
     bool irqRequested = false;
     bool nmiRequested = false;
 
-    // Constructor WITH disk support
-    CPU6502(AppleIIVideo* v, AppleIIKeyboard* k, DiskII* d)
-        : regA(0), regX(0), regY(0), regSP(0xFF), regPC(0xD000), regP(0x24),
-          totalCycles(0), video(v), keyboard(k), diskController(d) {
-        memset(ram, 0, sizeof(ram));
-    }
+    explicit CPU6502(AppleIIMemory* m)
+        : regA(0), regX(0), regY(0), regSP(0xFF), regPC(0), regP(0x24),
+          totalCycles(0), mem(m) {}
 
     enum StatusFlags {
         FLAG_CARRY = 0x01,
@@ -40,11 +39,13 @@ public:
     };
 
     static const uint8_t instructionCycles[256];
+    static const uint8_t instructionCycles65C02[256];
+
+    void reset();
 
     uint8_t readByte(uint16_t address);
     void writeByte(uint16_t address, uint8_t value);
     uint16_t readWord(uint16_t address);
-    void writeWord(uint16_t address, uint16_t value);
 
     void pushByte(uint8_t value);
     uint8_t pullByte();
@@ -58,7 +59,8 @@ public:
     bool getFlag(uint8_t flag) const;
     void updateZN(uint8_t value);
 
-    // Addressing modes
+    // Addressing modes (set pageCrossed when an indexed access crosses a page)
+    bool pageCrossed = false;
     uint16_t addrImmediate();
     uint16_t addrZeroPage();
     uint16_t addrZeroPageX();
@@ -69,49 +71,32 @@ public:
     uint16_t addrIndirect();
     uint16_t addrIndirectX();
     uint16_t addrIndirectY();
-    uint16_t addrRelative();
+    uint16_t addrZeroPageIndirect();   // 65C02 (zp)
+    uint16_t addrAbsIndexedIndirect(); // 65C02 JMP (abs,X)
 
     // Instructions
     void ADC(uint16_t addr);
+    void doADC(uint8_t v);
     void AND(uint16_t addr);
     void ASL(uint16_t addr);
     void ASL_ACC();
-    void BCC();
-    void BCS();
-    void BEQ();
+    void branch(bool cond);
     void BIT(uint16_t addr);
-    void BMI();
-    void BNE();
-    void BPL();
     void BRK();
-    void BVC();
-    void BVS();
-    void CLC();
-    void CLD();
-    void CLI();
-    void CLV();
     void CMP(uint16_t addr);
     void CPX(uint16_t addr);
     void CPY(uint16_t addr);
     void DEC(uint16_t addr);
-    void DEX();
-    void DEY();
     void EOR(uint16_t addr);
     void INC(uint16_t addr);
-    void INX();
-    void INY();
-    void JMP(uint16_t addr);
     void JSR(uint16_t addr);
     void LDA(uint16_t addr);
     void LDX(uint16_t addr);
     void LDY(uint16_t addr);
     void LSR(uint16_t addr);
     void LSR_ACC();
-    void NOP();
     void ORA(uint16_t addr);
-    void PHA();
     void PHP();
-    void PLA();
     void PLP();
     void ROL(uint16_t addr);
     void ROL_ACC();
@@ -120,25 +105,20 @@ public:
     void RTI();
     void RTS();
     void SBC(uint16_t addr);
-    void SEC();
-    void SED();
-    void SEI();
-    void STA(uint16_t addr);
-    void STX(uint16_t addr);
-    void STY(uint16_t addr);
-    void TAX();
-    void TAY();
-    void TSX();
-    void TXA();
-    void TXS();
-    void TYA();
+    void doSBC(uint8_t v);
+    void TSB(uint16_t addr);
+    void TRB(uint16_t addr);
 
-    void executeInstruction();
-
+    // Executes one instruction (or services a pending interrupt).
+    // Returns the number of cycles consumed.
+    int executeInstruction();
 
     void requestIRQ() { irqRequested = true; }
     void requestNMI() { nmiRequested = true; }
 
+private:
+    int extraCycles = 0;
+    void interrupt(uint16_t vector);
 };
 
 #endif

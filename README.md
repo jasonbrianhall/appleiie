@@ -1,96 +1,111 @@
 # Apple II Emulator
 
-A 6502 CPU emulator designed to run Apple II 2e firmware and BASIC programs. This project provides a functional emulation of the classic Apple II computer with a graphical text display powered by GTK.
+An Apple ][+ / //e / enhanced //e emulator with a GTK display, Disk II floppy
+support, color graphics and sound.
 
 ## Features
 
-- **6502 CPU Emulation**: Full implementation of the 6502 instruction set used in Apple II computers
-- **Text Display**: 40x24 character text mode rendering with authentic Apple II memory layout
-- **Keyboard Input**: Real-time keyboard input mapped to Apple II keyboard codes
-- **GTK UI**: Lightweight graphical interface for viewing screen output and providing input
-- **ROM Loading**: Load and execute Apple II firmware ROM files
-- **BASIC Support**: Load and run Apple II BASIC programs
+- **CPU**: NMOS 6502 and 65C02 (picked automatically from the ROM), including
+  decimal mode and cycle counts. Passes Klaus Dormann's 6502 functional test and
+  the standard 65C02 part of the extended opcode test.
+- **Machines**: Apple ][ / ][+ (12K ROM) and Apple //e / enhanced //e (16K ROM)
+  - 128K //e memory: aux RAM, 80STORE/RAMRD/RAMWRT/ALTZP, internal $Cx ROM,
+    language card (so Integer BASIC, ProDOS, etc. load)
+- **Video**: 40- and 80-column text (inverse/flashing, lower case), lo-res,
+  hi-res with NTSC-style artifact color, double lo-res, double hi-res, mixed
+  mode, page 2. Color, green, amber or white monitor, optional scanlines.
+- **Disk II** (slot 6, two drives): `.dsk`/`.do` (DOS 3.3 order), `.po`
+  (ProDOS order), `.nib`. Reads and **writes** — changes are saved back to the
+  image file when the drive motor stops, on eject and on exit. Read-only files
+  (or `-wp`) are write-protected. Boots DOS 3.3 and ProDOS.
+- **Sound**: speaker emulation through PulseAudio/PipeWire.
+- **Input**: full keyboard (arrows, Esc, Ctrl keys), Open/Closed Apple on
+  Alt keys, mouse as joystick/paddles, paste text into the emulator.
+- **Frontends**: GTK window with menus, a text-only ncurses mode, and a
+  headless mode for scripting/tests.
 
 ## Building
 
-### Prerequisites
-
-- G++ (C++17 support)
-- GTK+ 3.0 development libraries
-- pkg-config
-
-### Compilation
+Requires g++ (C++17), GTK 3, ncurses and pkg-config. PulseAudio development
+files are optional (no sound without them).
 
 ```bash
+# Debian/Ubuntu
+sudo apt install g++ pkg-config libgtk-3-dev libncurses-dev libpulse-dev
 ./build.sh
 ```
-
-This generates an executable `appleiie`.
 
 ## Usage
 
 ```bash
-./appleiie <rom.bin> [basic_program.bin]
+./appleiie [options] <rom.bin> [disk1] [disk2]
 ```
 
-### Arguments
+ROM images are not included. Use a 12K Apple ][+ ROM or a 16K //e ROM dump
+(`$C000-$FFFF`). The machine type is detected from the ROM. If you start
+without a disk, the machine boots straight to BASIC. You can insert a disk
+later (F3) and type `PR#6` to boot it.
 
-- `<rom.bin>` (required): The Apple II firmware ROM file to boot
-- `[basic_program.bin]` (optional): A BASIC program to load into memory at address $0801
+| Option | |
+|---|---|
+| `-ncurses` | Text-only terminal frontend |
+| `-input FILE` | Type the contents of FILE, e.g. a BASIC listing |
+| `-type TEXT` | Type TEXT (use `\n` for Return) |
+| `-wp` | Insert disks write-protected |
+| `-mono` | Start with a green monochrome monitor |
+| `-nosound` | Disable audio |
+| `-warp` | Run unthrottled |
+| `-headless SECONDS` | Run without a display for SECONDS of emulated time, then print the text screen |
+| `-screenshot FILE` | With `-headless`, also save the screen as PNG |
+| `-debug` | Write `debug.log` |
 
-### Example
+Typed and pasted text is fed in only while the program is waiting for a key,
+so it isn't lost during boot or disk access.
+
+### Examples
 
 ```bash
-./a.out apple2e.rom hello.bas
+./appleiie apple2e.rom dos33.dsk
+./appleiie apple2e.rom prodos.po games.dsk
+./appleiie -ncurses -input hello.bas apple2plus.rom
+./appleiie -headless 20 -type 'CATALOG\n' -screenshot cat.png apple2e.rom dos33.dsk
 ```
 
-## Controls
+## Keys
 
-- **Regular Keys**: Type to inject keys into the emulated system
-- **Enter**: Send carriage return
-- **Backspace**: Send backspace character
-- **Delete**: Send delete character
-- **Ctrl+C**: Trigger IRQ interrupt
+| Key | Action |
+|---|---|
+| F3 / F4 | Insert disk in drive 1 / 2 |
+| F5 | Cycle color / green / amber / white monitor |
+| F6 | Toggle scanlines |
+| F8 | Toggle warp speed |
+| F9 | Mute |
+| F12 | Reset (Ctrl-Reset) |
+| Ctrl+F12 | Power cycle |
+| Shift+Insert | Paste text |
+| Left Alt / Right Alt | Open Apple / Closed Apple (joystick buttons 0 / 1) |
+| Mouse | Joystick; left/right click are the fire buttons |
+| Caps Lock | Toggle the Apple's caps lock (on by default) |
+| Ctrl+Q | Quit |
 
-## Architecture
+Ctrl+C sends Ctrl-C to the Apple (breaks a running BASIC program).
 
-### Components
+By default, the emulator runs at full speed while a drive motor is on. You
+can turn this off under Machine → Fast Disk Access.
 
-- **CPU6502**: Main processor implementation with all 6502 instructions, addressing modes, and interrupt handling
-- **AppleIIVideo**: Text screen memory management and rendering with Cairo graphics library
-- **AppleIIKeyboard**: Keyboard input handling with Apple II protocol compatibility
-- **Memory**: 64KB addressable RAM with ROM area, I/O addresses, and video memory
+## Source layout
 
-### Memory Layout
-
-- `$0000-$00FF`: Zero page
-- `$0100-$01FF`: Stack
-- `$0200-$03FF`: General purpose RAM
-- `$0400-$07FF`: Text screen memory (40x24 characters)
-- `$C000-$C0FF`: I/O addresses (keyboard, display, etc.)
-- `$C100-$CFFF`: Peripheral slot ROM areas
-- `$D000-$FFFF`: Firmware ROM
-
-### Key Features
-
-- **Instruction Timing**: Accurate cycle counts for each 6502 instruction
-- **Interrupts**: Supports both NMI (non-maskable interrupt) and IRQ (interrupt request)
-- **Status Flags**: Complete flag register implementation (Carry, Zero, Interrupt, Decimal, Break, Overflow, Negative)
-
-## Debugging
-
-The emulator generates a `debug.log` file containing:
-- ROM loading information
-- Memory access patterns
-- CPU state when stuck or halted
-- Interrupt events
-- Keyboard input logging
-
-Monitor this file to troubleshoot program execution.
+- `cpu.h`, `instructions.cpp` — 6502/65C02 core
+- `memory.h/.cpp` — memory map, bank switching, soft switches, I/O dispatch
+- `ppu.h/.cpp` — video renderer and keyboard
+- `disk.h/.cpp` — Disk II controller, nibblizing and image saving
+- `speaker.h/.cpp` — speaker sound
+- `main.cpp` — GTK / ncurses / headless frontends
+- `charset.h` — built-in 5×7 font (generated by `tools/genfont.py`)
 
 ## Limitations
 
-- No disk support (no Disk II emulation)
-- Text mode only (no graphics modes)
-- No audio support
-- No peripheral card support beyond basic I/O
+- No copy-protected disk support (no WOZ images or bit-level timing)
+- No 13-sector (DOS 3.2) disks
+- No other peripheral cards (Mockingboard, mouse, printer, serial, clock)
+- MouseText characters are shown as inverse letters
