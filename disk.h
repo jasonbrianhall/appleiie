@@ -14,7 +14,14 @@ public:
     static const int SECTOR_TRACK_BYTES = 256 * SECTORS;  // 4096
     static const int NIB_TRACK_BYTES = 0x1A00;            // 6656
 
-    enum ImageFormat { FORMAT_DOS = 0, FORMAT_PRODOS = 1, FORMAT_NIB = 2 };
+    enum ImageFormat { FORMAT_DOS = 0, FORMAT_PRODOS = 1, FORMAT_NIB = 2, FORMAT_WOZ = 3 };
+
+    // A bit-level track from a WOZ image
+    struct WozTrack {
+        std::vector<uint8_t> bits;  // packed, MSB first
+        uint32_t bitCount = 0;
+        size_t fileOffset = 0;      // where the bits live in the file (for saving)
+    };
 
     struct Drive {
         std::string path;
@@ -27,12 +34,20 @@ public:
         std::vector<uint8_t> nibbles;  // numTracks * NIB_TRACK_BYTES
         int halfTrack = 0;
         int nibblePos = 0;
+
+        // WOZ (bitstream) disks
+        uint8_t tmap[160];               // quarter track -> track index (0xFF = none)
+        std::vector<WozTrack> wozTracks;
+        double cyclesPerBit = 4.0;
+        uint32_t bitPos = 0;
+        int lastTrackIndex = -1;
     };
 
     DiskII();
     ~DiskII();
 
-    // Insert a disk image (.dsk/.do = DOS order, .po = ProDOS order, .nib = raw).
+    // Insert a disk image (.dsk/.do = DOS order, .po = ProDOS order, .nib = raw,
+    // .woz = WOZ 1/2 bitstream, needed for copy-protected originals).
     bool loadDisk(int drive, const std::string& filename, bool writeProtect = false);
     // Write back any changes and remove the disk.
     void eject(int drive);
@@ -71,6 +86,20 @@ private:
     uint32_t noise = 0x12345678;
     uint64_t motorOffCycle = 0;  // when a requested motor-off takes effect
     uint64_t now() const { return cycles ? *cycles : 0; }
+
+    // Bitstream (WOZ) engine
+    uint64_t wozLastCycle = 0;
+    double wozBitFrac = 0;
+    uint8_t shiftReg = 0;
+    uint64_t latchCycle = 0;
+    uint8_t headWindow = 0;
+    uint8_t writeReg = 0;
+    bool isWoz() const { return drives[curDrive].loaded && drives[curDrive].format == FORMAT_WOZ; }
+    WozTrack* wozCurrentTrack();
+    void wozAdvance();
+    uint8_t wozRead();
+    bool loadWoz(Drive& drv, const std::vector<uint8_t>& data, std::string& err);
+    bool saveWoz(Drive& drv);
 
     void setPhase(int phase, bool on);
     uint8_t readNibble();
