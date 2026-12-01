@@ -156,6 +156,11 @@ static bool createWindow(bool fullscreen) {
 #endif
     SDL_Surface* screen = SDL_GetWindowSurface(window);
     if (!screen) return false;
+#ifdef __DJGPP__
+    // SDL's DOS driver draws its own mouse pointer onto the screen; the GUI
+    // (sdl_gui.cpp) already draws one, so hide SDL's or there are two.
+    SDL_HideCursor();
+#endif
     screenIndexed = SDL_ISPIXELFORMAT_INDEXED(screen->format);
     if (screenIndexed) {
         SDL_Surface* internal = (SDL_Surface*)SDL_GetPointerProperty(SDL_GetWindowProperties(window),
