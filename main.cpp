@@ -234,7 +234,7 @@ static gboolean cpu_tick(gpointer) {
     auto now = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(now - g_lastTick).count();
     g_lastTick = now;
-    e.advance(elapsed, 0.012);
+    e.advance(elapsed, 0.008);  // in warp, spend at most ~8 ms per tick
     gtk_widget_queue_draw(g_drawing);
     update_title();
     return TRUE;
@@ -509,7 +509,9 @@ static void runGTK(int argc, char* argv[]) {
     update_title();
 
     g_lastTick = std::chrono::steady_clock::now();
-    g_timeout_add(10, cpu_tick, NULL);
+    // Run below GTK's redraw/input priority so the window stays responsive
+    // even when warp mode keeps the emulator busy.
+    g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE, 10, cpu_tick, NULL, NULL);
     gtk_main();
 }
 #endif
