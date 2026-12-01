@@ -5,21 +5,21 @@
 #   make run        run it in DOSBox (this folder as C:)
 #   make clean
 #
-# Uses SDL3's DOS port (VESA/VGA video, Sound Blaster, keyboard, gameport
-# joystick) and CWSDPMI, both taken from the SDLPoPDOS project's msdos/
-# folder (https://github.com/jasonbrianhall/SDLPoPDOS). If SDLDOS isn't set,
-# that folder is fetched into deps/ on the first build (git sparse clone).
+# Uses SDL3 with its DOS port (VESA/VGA video, Sound Blaster, keyboard,
+# gameport joystick) and CWSDPMI, both included in this folder:
+#   SDL3/         the SDL3 sources needed for the DJGPP build (zlib licence)
+#   sdl3-config/  SDL build configuration for DOS
+#   cwsdpmi/      CWSDPMI DPMI host (stub + docs + source)
 #
 # Needs a DJGPP cross compiler on the PATH (i586-pc-msdosdjgpp-g++; prebuilt:
 # https://github.com/andrewwutw/build-djgpp/releases), or Docker, which gets
-# the djfdyuruiry/djgpp image instead. Plus make and git.
+# the djfdyuruiry/djgpp image instead. Plus GNU make.
 
 SRC     := ..
 BUILD   := build
-SDLDOS  ?= deps/SDLPoPDOS/msdos
-SDL     := $(SDLDOS)/SDL3
-SDLCFG  := $(SDLDOS)/sdl3-config
-CWSDPMI := $(SDLDOS)/cwsdpmi
+SDL     := SDL3
+SDLCFG  := sdl3-config
+CWSDPMI := cwsdpmi
 
 DOS_TARGET  = appleiie.exe
 COFF_TARGET = $(BUILD)/appleiie.coff
@@ -43,19 +43,7 @@ AR_DOS   = $(CROSS)ar
 EXE2COFF = $(shell command -v $(CROSS)exe2coff 2>/dev/null || echo $(dir $(shell command -v $(CROSS)gcc))../i586-pc-msdosdjgpp/bin/exe2coff)
 endif
 
-# Fetch SDL3/CWSDPMI first (in its own make run, so their sources exist
-# when the build rules are read), then build.
-all: $(SDL)/include/SDL3/SDL.h
-	$(MAKE) msdos_embedded
-
-# ---------------------------------------------------------------- SDL3 / CWSDPMI source
-$(SDL)/include/SDL3/SDL.h:
-	@echo "Fetching SDL3 (DOS port) and CWSDPMI from SDLPoPDOS ..."
-	rm -rf deps/SDLPoPDOS
-	git clone --depth 1 --filter=blob:none --sparse https://github.com/jasonbrianhall/SDLPoPDOS deps/SDLPoPDOS
-	cd deps/SDLPoPDOS && git sparse-checkout set msdos/SDL3/include msdos/SDL3/src msdos/sdl3-config msdos/cwsdpmi
-
-fetch: $(SDL)/include/SDL3/SDL.h
+all: msdos_embedded
 
 # ---------------------------------------------------------------- SDL3
 SDL_CFLAGS = -O2 -DNDEBUG -fno-strict-aliasing -w \
@@ -64,7 +52,7 @@ SDL_CFLAGS = -O2 -DNDEBUG -fno-strict-aliasing -w \
              -I$(SDLCFG)/build_config -I$(SDLCFG) -I$(SDL)/include -I$(SDL)/src \
              -idirafter $(SDL)/src/video/khronos
 
-# The SDL3 sources for DJGPP (the same list as SDLPoPDOS/msdos/Makefile).
+# The SDL3 sources compiled for DJGPP.
 SDL_SRCS = \
   src/SDL.c \
   src/SDL_assert.c \
@@ -275,7 +263,7 @@ SDL_SRCS = \
 
 SDL_OBJS = $(addprefix $(BUILD)/sdl/,$(SDL_SRCS:.c=.o))
 
-$(BUILD)/sdl/%.o: $(SDL)/%.c | $(SDL)/include/SDL3/SDL.h
+$(BUILD)/sdl/%.o: $(SDL)/%.c
 	@mkdir -p $(dir $@)
 	$(CC_DOS) $(SDL_CFLAGS) -MMD -MP -c $< -o $@
 
@@ -293,15 +281,15 @@ EMU_SRCS = main_sdl.cpp sdl_gui.cpp instructions.cpp memory.cpp disk.cpp ppu.cpp
 EMU_OBJS = $(addprefix $(BUILD)/obj/,$(EMU_SRCS:.cpp=.o))
 HDRS     = $(wildcard $(SRC)/*.h)
 
-$(BUILD)/obj/%.o: $(SRC)/%.cpp $(HDRS) | $(SDL)/include/SDL3/SDL.h
+$(BUILD)/obj/%.o: $(SRC)/%.cpp $(HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX_DOS) $(CXXFLAGS) -c $< -o $@
 
 ifeq ($(DOCKER),1)
 # Everything that needs the compiler happens in the container.
-$(COFF_TARGET): FORCE | $(SDL)/include/SDL3/SDL.h
+$(COFF_TARGET): FORCE
 	docker pull $(DJGPP_IMAGE)
-	$(RUN) "make DOCKER=0 CROSS= CC_DOS=gcc CXX_DOS=g++ AR_DOS=ar EXE2COFF=exe2coff SDLDOS=$(SDLDOS) $(COFF_TARGET)"
+	$(RUN) "make DOCKER=0 CROSS= CC_DOS=gcc CXX_DOS=g++ AR_DOS=ar EXE2COFF=exe2coff $(COFF_TARGET)"
 FORCE:
 .PHONY: FORCE
 else
@@ -320,21 +308,18 @@ msdos_embedded: $(COFF_TARGET)
 	@echo "Created $(DOS_TARGET); put APPLE2E.ROM and your disk images next to it"
 
 # ---------------------------------------------------------------- packaging
-dist: all
+dist: msdos_embedded
 	rm -rf $(BUILD)/dist && mkdir -p $(BUILD)/dist/APPLEIIE
 	cp $(DOS_TARGET) $(BUILD)/dist/APPLEIIE/APPLEIIE.EXE
 	sed 's/$$/\r/' README.md > $(BUILD)/dist/APPLEIIE/README.TXT
 	@echo "Created $(BUILD)/dist/APPLEIIE (add APPLE2E.ROM and disk images)"
 
 # DOSBox with this folder as C:.
-run: all
+run: msdos_embedded
 	printf '[cpu]\ncore=dynamic\ncputype=pentium_slow\ncycles=max\n[dosbox]\nmachine=svga_s3\nmemsize=64\n[sblaster]\nsbtype=sb16\n[autoexec]\nmount c $(abspath .)\nc:\nSET BLASTER=A220 I7 D1 H5 T6\nAPPLEIIE.EXE\n' > $(BUILD)/dosbox.conf
 	dosbox -conf $(BUILD)/dosbox.conf
 
 clean:
 	rm -rf $(BUILD) $(DOS_TARGET)
 
-distclean: clean
-	rm -rf deps
-
-.PHONY: all fetch msdos_embedded dist run clean distclean
+.PHONY: all msdos_embedded dist run clean
