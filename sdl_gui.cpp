@@ -1,0 +1,800 @@
+// sdl_gui.cpp - see sdl_gui.h. Look and feel follow WarpNES's SDLGui.cpp
+// (https://github.com/jasonbrianhall/warpnes, MIT), including its DejaVu
+// Sans Mono GUI font (GuiFontDejaVu.h, Bitstream Vera licence).
+
+#include "sdl_gui.h"
+#include "GuiFontDejaVu.h"
+#include "emulator.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cctype>
+
+// ---------------------------------------------------------------- canvas
+
+static uint32_t* cv = nullptr;   // 560x384 framebuffer, drawn at 2x
+static const int FBW = 560, FBH = 384, S = 2;
+
+static const uint32_t C_FACE = 0xC0C0C0, C_LIGHT = 0xFFFFFF, C_SHADOW = 0x808080, C_DARK = 0x000000;
+static const uint32_t C_TITLE = 0x000080, C_TEXT = 0x000000, C_WHITE = 0xFFFFFF, C_GRAY = 0x808080;
+static const uint32_t C_DIR = 0x0000A0, C_ACCENT = 0xB00000;
+
+static const int CHAR_W = 6, LINE_H = 10, BAR_H = 11;
+
+static void fill(int x, int y, int w, int h, uint32_t c) {
+    int x0 = std::max(0, x * S), y0 = std::max(0, y * S);
+    int x1 = std::min(FBW, (x + w) * S), y1 = std::min(FBH, (y + h) * S);
+    for (int py = y0; py < y1; py++) {
+        uint32_t* row = cv + py * FBW;
+        for (int px = x0; px < x1; px++) row[px] = c;
+    }
+}
+static void hline(int x, int y, int w, uint32_t c) { fill(x, y, w, 1, c); }
+static void vline(int x, int y, int h, uint32_t c) { fill(x, y, 1, h, c); }
+static void pset(int x, int y, uint32_t c) { fill(x, y, 1, 1, c); }
+
+static void bevel(int x, int y, int w, int h, bool raised) {
+    uint32_t tl = raised ? C_LIGHT : C_SHADOW, br = raised ? C_DARK : C_LIGHT;
+    hline(x, y, w, tl);
+    vline(x, y, h, tl);
+    hline(x, y + h - 1, w, br);
+    vline(x + w - 1, y, h, br);
+    if (raised) {
+        hline(x + 1, y + h - 2, w - 2, C_SHADOW);
+        vline(x + w - 2, y + 1, h - 2, C_SHADOW);
+    }
+}
+
+static uint32_t mix(uint32_t d, uint32_t c, int a) {  // a/255 of c over d
+    uint32_t r = (((d >> 16) & 255) * (255 - a) + ((c >> 16) & 255) * a) / 255;
+    uint32_t g = (((d >> 8) & 255) * (255 - a) + ((c >> 8) & 255) * a) / 255;
+    uint32_t b = ((d & 255) * (255 - a) + (c & 255) * a) / 255;
+    return (r << 16) | (g << 8) | b;
+}
+
+static void text(int x, int y, const std::string& s, uint32_t c) {
+    for (size_t i = 0; i < s.size(); i++, x += CHAR_W) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == ' ') continue;
+        if (ch < 33 || ch > 126) ch = '?';
+        const unsigned int* g = guiFont[ch - 32];
+        for (int row = 0; row < GUI_FONT_H; row++) {
+            unsigned int bits = g[row];
+            for (int col = 0; col < GUI_FONT_W && bits; col++, bits >>= 3) {
+                int a = bits & 7;
+                if (!a) continue;
+                int px = (x + col) * S, py = (y - 1 + row) * S;
+                if (px < 0 || py < 0 || px + 1 >= FBW || py + 1 >= FBH) continue;
+                for (int dy = 0; dy < S; dy++)
+                    for (int dx = 0; dx < S; dx++) {
+                        uint32_t& d = cv[(py + dy) * FBW + px + dx];
+                        d = a >= GUI_FONT_LEVELS ? c : mix(d, c, a * 255 / GUI_FONT_LEVELS);
+                    }
+            }
+        }
+    }
+}
+
+static int textWidth(const std::string& s) { return (int)s.size() * CHAR_W; }
+
+static std::string fitText(const std::string& s, int maxW, bool keepEnd = false) {
+    int maxChars = maxW / CHAR_W;
+    if ((int)s.size() <= maxChars) return s;
+    if (maxChars <= 3) return s.substr(0, std::max(maxChars, 0));
+    if (keepEnd) return "..." + s.substr(s.size() - (maxChars - 3));
+    return s.substr(0, maxChars - 3) + "...";
+}
+
+static void window(int x, int y, int w, int h, const std::string& title) {
+    fill(x, y, w, h, C_FACE);
+    bevel(x, y, w, h, true);
+    fill(x + 2, y + 2, w - 4, 10, C_TITLE);
+    text(x + 4, y + 3, fitText(title, w - 8), C_WHITE);
+}
+
+static bool inside(int px, int py, int x, int y, int w, int h) {
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+static const char* const cursorShape[] = {
+    "1", "11", "121", "1221", "12221", "122221", "1222221", "12222221",
+    "122222221", "1222211111", "1221221", "121 1221", "11  1221", "1    1221",
+    "     1221", "      11",
+};
+
+static void drawCursor(int x, int y) {
+    for (int r = 0; r < 16; r++)
+        for (int c = 0; cursorShape[r][c]; c++) {
+            char k = cursorShape[r][c];
+            if (k == '1') pset(x + c, y + r, C_DARK);
+            else if (k == '2') pset(x + c, y + r, C_WHITE);
+        }
+}
+
+static void checkMark(int x, int y, uint32_t c) {
+    static const char* shape[] = {"     1", "    11", "1  11 ", "1111  ", " 11   "};
+    for (int r = 0; r < 5; r++)
+        for (int k = 0; shape[r][k]; k++)
+            if (shape[r][k] == '1') pset(x + k, y + r, c);
+}
+
+struct Button {
+    int x = 0, y = 0, w = 0, h = 0;
+    std::string label;
+    void set(int bx, int by, int bw, const std::string& l) { x = bx; y = by; w = bw; h = 13; label = l; }
+    bool hit(int px, int py) const { return inside(px, py, x, y, w, h); }
+    void draw() const {
+        fill(x, y, w, h, C_FACE);
+        bevel(x, y, w, h, true);
+        std::string t = fitText(label, w - 4);
+        text(x + (w - textWidth(t)) / 2, y + 3, t, C_TEXT);
+    }
+};
+
+// ---------------------------------------------------------------- dialogs
+
+enum class Result { Keep, Close };
+
+class GuiDialog {
+public:
+    explicit GuiDialog(Gui& g) : gui(g) {}
+    virtual ~GuiDialog() {}
+    virtual void draw(uint32_t now) = 0;
+    virtual Result key(int scancode, int keycode, bool ctrl, bool shift) = 0;
+    virtual Result mouse(int x, int y, int button, bool down, uint32_t now) = 0;
+    virtual Result wheel(int) { return Result::Keep; }
+    Gui& gui;
+};
+
+class MessageDialog : public GuiDialog {
+public:
+    MessageDialog(Gui& g, const std::string& t, const std::string& body) : GuiDialog(g), title(t) {
+        size_t p = 0;
+        while (p <= body.size()) {
+            size_t n = body.find('\n', p);
+            if (n == std::string::npos) n = body.size();
+            lines.push_back(body.substr(p, n - p));
+            p = n + 1;
+        }
+        int tw = textWidth(title) + 16;
+        for (auto& l : lines) tw = std::max(tw, textWidth(l) + 16);
+        w = std::min(Gui::W - 8, std::max(tw, 90));
+        h = 16 + (int)lines.size() * LINE_H + 22;
+        x = (Gui::W - w) / 2;
+        y = std::max(BAR_H + 2, (Gui::H - h) / 2);
+        ok.set(x + (w - 50) / 2, y + h - 18, 50, "OK");
+    }
+    void draw(uint32_t) override {
+        window(x, y, w, h, title);
+        for (size_t i = 0; i < lines.size(); i++) text(x + 8, y + 16 + (int)i * LINE_H, fitText(lines[i], w - 12), C_TEXT);
+        ok.draw();
+    }
+    Result key(int sc, int, bool, bool) override {
+        return (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER ||
+                sc == SDL_SCANCODE_SPACE) ? Result::Close : Result::Keep;
+    }
+    Result mouse(int mx, int my, int button, bool down, uint32_t) override {
+        return (button == 1 && !down && ok.hit(mx, my)) ? Result::Close : Result::Keep;
+    }
+
+private:
+    std::string title;
+    std::vector<std::string> lines;
+    int x, y, w, h;
+    Button ok;
+};
+
+static bool isDiskImage(const std::string& name) {
+    size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string e = name.substr(dot + 1);
+    for (char& c : e) c = (char)tolower((unsigned char)c);
+    return e == "dsk" || e == "do" || e == "po" || e == "nib" || e == "woz";
+}
+
+static std::string joinPath(const std::string& dir, const std::string& name) {
+    if (dir.empty() || dir == ".") return name;
+    char last = dir.back();
+    return (last == '/' || last == '\\' || last == ':') ? dir + name : dir + "/" + name;
+}
+
+static std::string parentDir(const std::string& dir) {
+    if (dir == ".") return "..";
+    size_t slash = dir.find_last_of("/\\");
+    std::string last = slash == std::string::npos ? dir : dir.substr(slash + 1);
+    if (last == "..") return dir + "/..";
+    return slash == std::string::npos ? "." : dir.substr(0, slash);
+}
+
+class DiskDialog : public GuiDialog {
+public:
+    struct Entry { std::string name; bool isDir; };
+
+    DiskDialog(Gui& g, int d) : GuiDialog(g), drive(d) {
+        x = 10; y = BAR_H + 3; w = Gui::W - 20; h = Gui::H - y - 4;
+        listX = x + 6; listY = y + 26; listW = w - 12;
+        rows = (h - 26 - 24) / LINE_H;
+        int bw = 56, by = y + h - 18, gap = 8;
+        int bx = x + (w - (3 * bw + 2 * gap)) / 2;
+        bInsert.set(bx, by, bw, "Insert");
+        bEject.set(bx + bw + gap, by, bw, "Eject");
+        bCancel.set(bx + 2 * (bw + gap), by, bw, "Cancel");
+        load(gui.startDir);
+    }
+
+    void load(const std::string& d) {
+        dir = d;
+        entries.clear();
+        entries.push_back({"..", true});
+        std::vector<Entry> found;
+        SDL_EnumerateDirectory(dir.c_str(), enumCb, &found);
+        std::sort(found.begin(), found.end(), [](const Entry& a, const Entry& b) {
+            if (a.isDir != b.isDir) return a.isDir;
+            return SDL_strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        entries.insert(entries.end(), found.begin(), found.end());
+        sel = entries.size() > 1 ? 1 : 0;
+        // Start on the disk that is in the drive, if it is in this folder
+        const DiskII::Drive& drv = gui.host.emu().disk.drive(drive);
+        if (drv.loaded) {
+            std::string cur = drv.path.substr(drv.path.find_last_of("/\\") + 1);
+            for (size_t i = 0; i < entries.size(); i++)
+                if (!entries[i].isDir && entries[i].name == cur) sel = (int)i;
+        }
+        top = std::max(0, sel - rows / 2);
+        clampTop();
+    }
+
+    static SDL_EnumerationResult SDLCALL enumCb(void* ud, const char* dirname, const char* fname) {
+        std::vector<Entry>* list = (std::vector<Entry>*)ud;
+        std::string name = fname;
+        if (name == "." || name == "..") return SDL_ENUM_CONTINUE;
+        SDL_PathInfo info;
+        bool isDir = SDL_GetPathInfo((std::string(dirname) + name).c_str(), &info) &&
+                     info.type == SDL_PATHTYPE_DIRECTORY;
+        if (isDir || isDiskImage(name)) list->push_back({name, isDir});
+        return SDL_ENUM_CONTINUE;
+    }
+
+    void clampTop() {
+        int n = (int)entries.size();
+        if (sel < top) top = sel;
+        if (sel >= top + rows) top = sel - rows + 1;
+        top = std::max(0, std::min(top, std::max(0, n - rows)));
+    }
+
+    Result activate() {
+        if (entries.empty()) return Result::Keep;
+        const Entry& e = entries[sel];
+        if (e.isDir) {
+            load(e.name == ".." ? parentDir(dir) : joinPath(dir, e.name));
+            return Result::Keep;
+        }
+        std::string path = joinPath(dir, e.name);
+        if (gui.host.emu().disk.loadDisk(drive, path)) {
+            gui.startDir = dir;
+            gui.toast("Drive " + std::to_string(drive + 1) + ": " + e.name, SDL_GetTicks());
+            return Result::Close;
+        }
+        gui.showMessage("Insert Disk", "Could not load\n" + e.name + "\n\nUnsupported or damaged image.");
+        return Result::Keep;
+    }
+
+    Result eject() {
+        gui.host.emu().disk.eject(drive);
+        gui.toast("Drive " + std::to_string(drive + 1) + " ejected", SDL_GetTicks());
+        return Result::Close;
+    }
+
+    void draw(uint32_t) override {
+        window(x, y, w, h, "Insert Disk in Drive " + std::to_string(drive + 1));
+        const DiskII::Drive& drv = gui.host.emu().disk.drive(drive);
+        std::string inDrive = drv.loaded ? drv.path.substr(drv.path.find_last_of("/\\") + 1) : "(empty)";
+        text(x + 6, y + 15, fitText("In drive: " + inDrive, w - 12), C_TEXT);
+        // list box
+        int lh = rows * LINE_H + 4;
+        fill(listX, listY, listW, lh, C_WHITE);
+        bevel(listX, listY, listW, lh, false);
+        for (int i = 0; i < rows; i++) {
+            int idx = top + i;
+            if (idx >= (int)entries.size()) break;
+            const Entry& e = entries[idx];
+            int ry = listY + 2 + i * LINE_H;
+            uint32_t col = e.isDir ? C_DIR : C_TEXT;
+            if (idx == sel) {
+                fill(listX + 2, ry, listW - 4, LINE_H, C_TITLE);
+                col = C_WHITE;
+            }
+            std::string label = e.isDir ? "[" + e.name + "]" : e.name;
+            text(listX + 4, ry + 1, fitText(label, listW - 10), col);
+        }
+        // scroll position marker
+        int n = (int)entries.size();
+        if (n > rows) {
+            int th = std::max(6, (lh - 4) * rows / n);
+            int ty = listY + 2 + (lh - 4 - th) * top / std::max(1, n - rows);
+            fill(listX + listW - 5, ty, 3, th, C_SHADOW);
+        }
+        text(x + 6, listY - 10, fitText(dir, w - 12, true), C_SHADOW);
+        bInsert.draw();
+        bEject.draw();
+        bCancel.draw();
+    }
+
+    Result key(int sc, int kc, bool, bool) override {
+        int n = (int)entries.size();
+        switch (sc) {
+        case SDL_SCANCODE_ESCAPE: return Result::Close;
+        case SDL_SCANCODE_UP: sel = std::max(0, sel - 1); break;
+        case SDL_SCANCODE_DOWN: sel = std::min(n - 1, sel + 1); break;
+        case SDL_SCANCODE_PAGEUP: sel = std::max(0, sel - rows); break;
+        case SDL_SCANCODE_PAGEDOWN: sel = std::min(n - 1, sel + rows); break;
+        case SDL_SCANCODE_HOME: sel = 0; break;
+        case SDL_SCANCODE_END: sel = n - 1; break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: return activate();
+        case SDL_SCANCODE_BACKSPACE: load(parentDir(dir)); return Result::Keep;
+        case SDL_SCANCODE_DELETE: return eject();
+        default:
+            if (kc >= 'a' && kc <= 'z') {
+                for (int i = 1; i <= n; i++) {
+                    int j = (sel + i) % n;
+                    if (tolower((unsigned char)entries[j].name[0]) == kc) { sel = j; break; }
+                }
+            }
+        }
+        clampTop();
+        return Result::Keep;
+    }
+
+    Result mouse(int mx, int my, int button, bool down, uint32_t now) override {
+        if (button != 1) return Result::Keep;
+        if (!down) {
+            if (bInsert.hit(mx, my)) return activate();
+            if (bEject.hit(mx, my)) return eject();
+            if (bCancel.hit(mx, my)) return Result::Close;
+            return Result::Keep;
+        }
+        if (inside(mx, my, listX, listY + 2, listW - 6, rows * LINE_H)) {
+            int idx = top + (my - listY - 2) / LINE_H;
+            if (idx < (int)entries.size()) {
+                bool dbl = idx == sel && now - lastClick < 450;
+                sel = idx;
+                lastClick = now;
+                if (dbl) return activate();
+            }
+        }
+        return Result::Keep;
+    }
+
+    Result wheel(int dy) override {
+        sel = std::max(0, std::min((int)entries.size() - 1, sel - dy * 3));
+        clampTop();
+        return Result::Keep;
+    }
+
+private:
+    int drive;
+    std::string dir;
+    std::vector<Entry> entries;
+    int sel = 0, top = 0, rows = 10;
+    int x, y, w, h, listX, listY, listW;
+    uint32_t lastClick = 0;
+    Button bInsert, bEject, bCancel;
+};
+
+// ---------------------------------------------------------------- menus
+
+enum MenuId {
+    M_DISK1 = 1, M_DISK2, M_EJECT1, M_EJECT2, M_SHOT, M_PASTE, M_EXIT,
+    M_RESET, M_POWER, M_WARP, M_FASTDISK, M_CAPS, M_SOUND, M_JOYINFO,
+    M_COLOR, M_GREEN, M_AMBER, M_WHITE, M_SCAN, M_FULL,
+    M_KEYS, M_ABOUT
+};
+
+struct MenuItem { std::string label; std::string keys; int id; };  // empty label: separator
+struct Menu { std::string title; std::vector<MenuItem> items; };
+
+static std::vector<Menu> buildMenus(GuiHost& host) {
+    std::vector<Menu> m;
+    Menu file{"File", {{"Insert Disk 1...", "F3", M_DISK1}, {"Insert Disk 2...", "F4", M_DISK2},
+                       {"Eject Disk 1", "", M_EJECT1}, {"Eject Disk 2", "", M_EJECT2},
+                       {"", "", 0}, {"Save Screenshot", "", M_SHOT}}};
+    if (host.canPaste()) file.items.push_back({"Paste Text", "Sh+Ins", M_PASTE});
+    file.items.push_back({"", "", 0});
+    file.items.push_back({"Exit", "Ctrl+Q", M_EXIT});
+    m.push_back(file);
+
+    std::string joy = host.joystickName();
+    m.push_back({"Machine", {{"Reset", "F12", M_RESET}, {"Power Cycle", "Ctrl+F12", M_POWER},
+                             {"", "", 0},
+                             {"Warp Speed", "F8", M_WARP}, {"Fast Disk Access", "", M_FASTDISK},
+                             {"Caps Lock", "", M_CAPS}, {"Sound", "F9", M_SOUND},
+                             {"", "", 0},
+                             {"Joystick: " + (joy.empty() ? std::string("none") : joy), "", M_JOYINFO}}});
+
+    Menu video{"Video", {{"Color Monitor", "F5", M_COLOR}, {"Green Monitor", "", M_GREEN},
+                         {"Amber Monitor", "", M_AMBER}, {"White Monitor", "", M_WHITE},
+                         {"", "", 0}, {"Scanlines", "F6", M_SCAN}}};
+    if (host.canFullscreen()) video.items.push_back({"Full Screen", "F11", M_FULL});
+    m.push_back(video);
+
+    m.push_back({"Help", {{"Keys...", "F1", M_KEYS}, {"About...", "", M_ABOUT}}});
+    return m;
+}
+
+static bool itemChecked(GuiHost& host, int id) {
+    Emulator& e = host.emu();
+    switch (id) {
+    case M_WARP: return e.warp;
+    case M_FASTDISK: return e.fastDisk;
+    case M_CAPS: return e.capsLock;
+    case M_SOUND: return !e.speaker.muted;
+    case M_COLOR: return e.video.displayType == AppleIIVideo::COLOR;
+    case M_GREEN: return e.video.displayType == AppleIIVideo::MONO_GREEN;
+    case M_AMBER: return e.video.displayType == AppleIIVideo::MONO_AMBER;
+    case M_WHITE: return e.video.displayType == AppleIIVideo::MONO_WHITE;
+    case M_SCAN: return e.video.scanlines;
+    case M_FULL: return host.isFullscreen();
+    }
+    return false;
+}
+
+static bool itemEnabled(GuiHost& host, int id) {
+    switch (id) {
+    case M_EJECT1: return host.emu().disk.drive(0).loaded;
+    case M_EJECT2: return host.emu().disk.drive(1).loaded;
+    case M_JOYINFO: return false;
+    }
+    return true;
+}
+
+static int menuTitleX(const std::vector<Menu>& m, int menu) {
+    int x = 6;
+    for (int i = 0; i < menu; i++) x += textWidth(m[i].title) + 12;
+    return x;
+}
+
+static const char* KEYS_TEXT =
+    "F10 or right-click   Menus\n"
+    "F3 / F4              Insert disk 1 / 2\n"
+    "F5 / F6              Monitor / scanlines\n"
+    "F8 / F9              Warp speed / sound\n"
+    "F12                  Reset (Ctrl-Reset)\n"
+    "Ctrl+F12             Power cycle\n"
+    "Left / Right Alt     Open / Closed Apple\n"
+    "Ctrl+Q               Exit";
+
+// ---------------------------------------------------------------- Gui
+
+Gui::Gui(GuiHost& h) : host(h) {}
+Gui::~Gui() {}
+
+void Gui::open() {
+    barOpen = true;
+    openMenu = -1;
+    hotItem = -1;
+}
+
+void Gui::close() {
+    barOpen = false;
+    openMenu = -1;
+    hotItem = -1;
+    dialog.reset();
+    pendingMessage.reset();
+}
+
+void Gui::openDiskBrowser(int drive) {
+    barOpen = true;
+    openMenu = -1;
+    dialog.reset(new DiskDialog(*this, drive));
+}
+
+void Gui::showMessage(const std::string& title, const std::string& text) {
+    barOpen = true;
+    pendingMessage.reset(new MessageDialog(*this, title, text));
+}
+
+void Gui::showKeys() {
+    barOpen = true;
+    openMenu = -1;
+    dialog.reset(new MessageDialog(*this, "Keys", KEYS_TEXT));
+}
+
+void Gui::toast(const std::string& text, uint32_t now) {
+    toastText = text;
+    toastStart = now ? now : 1;
+}
+
+void Gui::menuBox(int menu, int& x, int& y, int& w, int& h) const {
+    std::vector<Menu> m = buildMenus(host);
+    int labelW = 0, keysW = 0;
+    for (const MenuItem& it : m[menu].items) {
+        if (it.label.empty()) continue;
+        labelW = std::max(labelW, textWidth(it.label));
+        keysW = std::max(keysW, textWidth(it.keys));
+    }
+    w = labelW + (keysW ? keysW + 18 : 0) + 16;
+    h = 4;
+    for (const MenuItem& it : m[menu].items) h += it.label.empty() ? 5 : LINE_H + 1;
+    x = menuTitleX(m, menu) - 2;
+    if (x + w > W - 1) x = W - 1 - w;
+    y = BAR_H;
+}
+
+int Gui::menuAt(int x, int y) const {
+    if (y < 0 || y >= BAR_H) return -1;
+    std::vector<Menu> m = buildMenus(host);
+    for (size_t i = 0; i < m.size(); i++) {
+        int tx = menuTitleX(m, (int)i) - 4;
+        if (x >= tx && x < tx + textWidth(m[i].title) + 8) return (int)i;
+    }
+    return -1;
+}
+
+int Gui::itemAt(int menu, int px, int py) const {
+    if (menu < 0) return -1;
+    int x, y, w, h;
+    menuBox(menu, x, y, w, h);
+    if (!inside(px, py, x, y, w, h)) return -1;
+    std::vector<Menu> m = buildMenus(host);
+    int iy = y + 2;
+    for (size_t i = 0; i < m[menu].items.size(); i++) {
+        int ih = m[menu].items[i].label.empty() ? 5 : LINE_H + 1;
+        if (py >= iy && py < iy + ih) return m[menu].items[i].label.empty() ? -1 : (int)i;
+        iy += ih;
+    }
+    return -1;
+}
+
+void Gui::moveHot(int menu, int dir) {
+    std::vector<Menu> m = buildMenus(host);
+    int n = (int)m[menu].items.size();
+    int i = hotItem;
+    for (int k = 0; k < n; k++) {
+        i = i < 0 ? (dir > 0 ? 0 : n - 1) : (i + dir + n) % n;
+        const MenuItem& it = m[menu].items[i];
+        if (!it.label.empty() && itemEnabled(host, it.id)) { hotItem = i; return; }
+    }
+}
+
+void Gui::runItem(int menu, int item) {
+    std::vector<Menu> m = buildMenus(host);
+    const MenuItem& it = m[menu].items[item];
+    if (!itemEnabled(host, it.id)) return;
+    Emulator& e = host.emu();
+    openMenu = -1;
+    hotItem = -1;
+    uint32_t now = SDL_GetTicks();
+    switch (it.id) {
+    case M_DISK1: dialog.reset(new DiskDialog(*this, 0)); return;
+    case M_DISK2: dialog.reset(new DiskDialog(*this, 1)); return;
+    case M_EJECT1: e.disk.eject(0); toast("Drive 1 ejected", now); break;
+    case M_EJECT2: e.disk.eject(1); toast("Drive 2 ejected", now); break;
+    case M_SHOT: close(); host.screenshot(); return;
+    case M_PASTE: host.paste(); break;
+    case M_EXIT: host.quit(); return;
+    case M_RESET: e.ctrlReset(); break;
+    case M_POWER: e.powerCycle(); toast("Power cycle", now); break;
+    case M_WARP: e.warp = !e.warp; break;
+    case M_FASTDISK: e.fastDisk = !e.fastDisk; break;
+    case M_CAPS: e.capsLock = !e.capsLock; break;
+    case M_SOUND: e.speaker.muted = !e.speaker.muted; break;
+    case M_COLOR: e.video.displayType = AppleIIVideo::COLOR; break;
+    case M_GREEN: e.video.displayType = AppleIIVideo::MONO_GREEN; break;
+    case M_AMBER: e.video.displayType = AppleIIVideo::MONO_AMBER; break;
+    case M_WHITE: e.video.displayType = AppleIIVideo::MONO_WHITE; break;
+    case M_SCAN: e.video.scanlines = !e.video.scanlines; break;
+    case M_FULL: host.toggleFullscreen(); break;
+    case M_KEYS: dialog.reset(new MessageDialog(*this, "Keys", KEYS_TEXT)); return;
+    case M_ABOUT: {
+        std::string about = std::string(e.modelName()) + " emulator\n\n"
+                            "Disk II: .dsk .do .po .nib .woz\n"
+                            "https://github.com/jasonbrianhall/appleiie";
+        std::string vm = host.videoModeName();
+        if (!vm.empty()) about += "\n\nVideo: " + vm;
+        dialog.reset(new MessageDialog(*this, "About", about));
+        return;
+    }
+    }
+    close();  // most items go straight back to the Apple
+}
+
+bool Gui::keyDown(int sc, int kc, bool ctrl, bool shift, uint32_t now) {
+    (void)now;
+    if (pendingMessage) {
+        if (pendingMessage->key(sc, kc, ctrl, shift) == Result::Close) {
+            pendingMessage.reset();
+            if (!dialog) close();
+        }
+        return true;
+    }
+    if (dialog) {
+        if (dialog->key(sc, kc, ctrl, shift) == Result::Close) close();
+        return true;
+    }
+    if (sc == SDL_SCANCODE_F10) {
+        if (barOpen) close();
+        else { open(); openMenu = 0; moveHot(0, 1); }
+        return true;
+    }
+    if (!barOpen) return false;
+
+    std::vector<Menu> m = buildMenus(host);
+    int n = (int)m.size();
+    switch (sc) {
+    case SDL_SCANCODE_ESCAPE:
+        if (openMenu >= 0) { openMenu = -1; hotItem = -1; }
+        else close();
+        return true;
+    case SDL_SCANCODE_LEFT:
+        openMenu = openMenu < 0 ? 0 : (openMenu + n - 1) % n;
+        hotItem = -1; moveHot(openMenu, 1);
+        return true;
+    case SDL_SCANCODE_RIGHT:
+        openMenu = openMenu < 0 ? 0 : (openMenu + 1) % n;
+        hotItem = -1; moveHot(openMenu, 1);
+        return true;
+    case SDL_SCANCODE_DOWN:
+        if (openMenu < 0) { openMenu = 0; hotItem = -1; }
+        moveHot(openMenu, 1);
+        return true;
+    case SDL_SCANCODE_UP:
+        if (openMenu < 0) { openMenu = 0; hotItem = -1; }
+        moveHot(openMenu, -1);
+        return true;
+    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+        if (openMenu < 0) { openMenu = 0; hotItem = -1; moveHot(0, 1); }
+        else if (hotItem >= 0) runItem(openMenu, hotItem);
+        return true;
+    default:
+        if (kc >= 'a' && kc <= 'z') {
+            if (openMenu < 0) {  // menu title by its first letter
+                for (int i = 0; i < n; i++)
+                    if (tolower((unsigned char)m[i].title[0]) == kc) { openMenu = i; hotItem = -1; moveHot(i, 1); }
+            } else {             // next item starting with that letter
+                int cnt = (int)m[openMenu].items.size();
+                for (int k = 1; k <= cnt; k++) {
+                    int j = (std::max(hotItem, 0) + k) % cnt;
+                    const MenuItem& it = m[openMenu].items[j];
+                    if (!it.label.empty() && itemEnabled(host, it.id) &&
+                        tolower((unsigned char)it.label[0]) == kc) { hotItem = j; break; }
+                }
+            }
+        }
+        return true;  // the Apple doesn't get keys while the menus are open
+    }
+}
+
+bool Gui::mouseMove(int x, int y, uint32_t now) {
+    if (x != mouseX || y != mouseY) {
+        mouseX = std::max(0, std::min(W - 1, x));
+        mouseY = std::max(0, std::min(H - 1, y));
+        lastMouseMove = now ? now : 1;
+        mouseSeen = true;
+    }
+    if (barOpen && !dialog && !pendingMessage) {
+        int mi = menuAt(mouseX, mouseY);
+        if (mi >= 0 && openMenu >= 0 && mi != openMenu) { openMenu = mi; hotItem = -1; }
+        if (openMenu >= 0) {
+            int it = itemAt(openMenu, mouseX, mouseY);
+            if (it >= 0) hotItem = it;
+        }
+    }
+    return active();
+}
+
+bool Gui::mouseButton(int x, int y, int button, bool down, uint32_t now) {
+    mouseMove(x, y, now);
+    if (pendingMessage) {
+        if (pendingMessage->mouse(mouseX, mouseY, button, down, now) == Result::Close) {
+            pendingMessage.reset();
+            if (!dialog) close();
+        }
+        return true;
+    }
+    if (dialog) {
+        if (dialog->mouse(mouseX, mouseY, button, down, now) == Result::Close) close();
+        return true;
+    }
+    bool barShowing = barOpen || (mouseSeen && now - lastMouseMove < 2500);
+    if (down && button == 3) {
+        if (barOpen) close();
+        else open();
+        return true;
+    }
+    if (button != 1) return barOpen;
+    if (down) {
+        int mi = barShowing ? menuAt(mouseX, mouseY) : -1;
+        if (mi >= 0) {
+            if (barOpen && openMenu == mi) { openMenu = -1; hotItem = -1; }
+            else { open(); openMenu = mi; hotItem = -1; }
+            return true;
+        }
+        if (barOpen && (openMenu < 0 || itemAt(openMenu, mouseX, mouseY) < 0)) {
+            int bx, by, bw, bh;
+            bool inMenu = false;
+            if (openMenu >= 0) { menuBox(openMenu, bx, by, bw, bh); inMenu = inside(mouseX, mouseY, bx, by, bw, bh); }
+            if (!inMenu) close();
+            return true;
+        }
+        return barOpen;
+    }
+    // button released over a menu item: run it
+    if (barOpen && openMenu >= 0) {
+        int it = itemAt(openMenu, mouseX, mouseY);
+        if (it >= 0) runItem(openMenu, it);
+        return true;
+    }
+    return barOpen;
+}
+
+bool Gui::mouseWheel(int dy, uint32_t now) {
+    (void)now;
+    if (pendingMessage) return true;
+    if (dialog) { dialog->wheel(dy); return true; }
+    return barOpen;
+}
+
+void Gui::draw(uint32_t* fb, uint32_t now) {
+    cv = fb;
+    bool recentMouse = mouseSeen && now - lastMouseMove < 2500;
+    std::vector<Menu> m = buildMenus(host);
+
+    if (barOpen || recentMouse) {
+        fill(0, 0, W, BAR_H, C_FACE);
+        hline(0, BAR_H - 1, W, C_SHADOW);
+        for (size_t i = 0; i < m.size(); i++) {
+            int tx = menuTitleX(m, (int)i);
+            if ((int)i == openMenu) {
+                fill(tx - 3, 1, textWidth(m[i].title) + 6, BAR_H - 2, C_TITLE);
+                text(tx, 2, m[i].title, C_WHITE);
+            } else {
+                text(tx, 2, m[i].title, C_TEXT);
+            }
+        }
+        if (barOpen) text(W - textWidth("Paused") - 4, 2, "Paused", C_ACCENT);
+    }
+
+    if (barOpen && openMenu >= 0 && !dialog) {
+        int x, y, mw, mh;
+        menuBox(openMenu, x, y, mw, mh);
+        fill(x, y, mw, mh, C_FACE);
+        bevel(x, y, mw, mh, true);
+        int iy = y + 2;
+        const Menu& menu = m[openMenu];
+        for (size_t i = 0; i < menu.items.size(); i++) {
+            const MenuItem& it = menu.items[i];
+            if (it.label.empty()) {
+                hline(x + 3, iy + 2, mw - 6, C_SHADOW);
+                hline(x + 3, iy + 3, mw - 6, C_LIGHT);
+                iy += 5;
+                continue;
+            }
+            bool enabled = itemEnabled(host, it.id);
+            uint32_t col = enabled ? C_TEXT : C_GRAY;
+            if ((int)i == hotItem && enabled) {
+                fill(x + 2, iy, mw - 4, LINE_H + 1, C_TITLE);
+                col = C_WHITE;
+            }
+            if (itemChecked(host, it.id)) checkMark(x + 2, iy + 3, col);
+            text(x + 9, iy + 2, it.label, col);
+            if (!it.keys.empty()) text(x + mw - 6 - textWidth(it.keys), iy + 2, it.keys, col);
+            iy += LINE_H + 1;
+        }
+    }
+
+    if (dialog) dialog->draw(now);
+    if (pendingMessage) pendingMessage->draw(now);
+
+    if (toastStart && now - toastStart < 2500) {
+        std::string t = fitText(toastText, W - 24);
+        int tw = textWidth(t) + 10, th = 14;
+        int tx = (W - tw) / 2, ty = H - th - 4;
+        fill(tx, ty, tw, th, C_FACE);
+        bevel(tx, ty, tw, th, true);
+        text(tx + 5, ty + 3, t, C_TEXT);
+    }
+
+    if (host.drawsOwnCursor() && (active() || recentMouse)) drawCursor(mouseX, mouseY);
+}
