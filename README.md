@@ -15,7 +15,9 @@ support, color graphics and sound.
   hi-res with NTSC-style artifact color, double lo-res, double hi-res, mixed
   mode, page 2. Color, green, amber or white monitor, optional scanlines.
 - **Disk II** (slot 6, two drives): `.dsk`/`.do` (DOS 3.3 order), `.po`
-  (ProDOS order), `.nib`. Reads and **writes** — changes are saved back to the
+  (ProDOS order), `.nib`, and `.woz` (WOZ 1 and 2). WOZ disks are emulated
+  bit by bit in real time, so copy-protected originals boot (tested with
+  the woz-a-day Prince of Persia). Reads and **writes** — changes are saved back to the
   image file when the drive motor stops, on eject and on exit. Read-only files
   (or `-wp`) are write-protected. Boots DOS 3.3 and ProDOS.
 - **Sound**: speaker emulation through PulseAudio/PipeWire.
@@ -105,7 +107,8 @@ can turn this off under Machine → Fast Disk Access.
 
 ## Limitations
 
-- No copy-protected disk support (no WOZ images or bit-level timing)
+- Copy protection only works from `.woz` images; quarter-track stepping is
+  approximated to half tracks
 - No 13-sector (DOS 3.2) disks
 - No other peripheral cards (Mockingboard, mouse, printer, serial, clock)
 - MouseText characters are shown as inverse letters

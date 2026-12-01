@@ -165,6 +165,31 @@ bool DiskII::loadDisk(int d, const std::string& filename, bool writeProtect) {
     file.close();
 
     std::string ext = lowerExt(filename);
+    if (data.size() >= 12 && (memcmp(data.data(), "WOZ1", 4) == 0 || memcmp(data.data(), "WOZ2", 4) == 0)) {
+        flush(d);
+        Drive& drv = drives[d];
+        int ht = drv.halfTrack;
+        drv = Drive();
+        drv.halfTrack = ht;
+        std::string err;
+        if (!loadWoz(drv, data, err)) {
+            drv = Drive();
+            drv.halfTrack = ht;
+            fprintf(stderr, "Unsupported WOZ image (%s): %s\n", err.c_str(), filename.c_str());
+            return false;
+        }
+        drv.path = filename;
+        drv.format = FORMAT_WOZ;
+        drv.image = data;
+        drv.writeProtected = drv.writeProtected || writeProtect || access(filename.c_str(), W_OK) != 0;
+        drv.loaded = true;
+        everLoaded = true;
+        wozLastCycle = now();
+        printf("Drive %d: %s (WOZ%c bitstream, %zu tracks%s)\n", d + 1, filename.c_str(), data[3],
+               drv.wozTracks.size(), drv.writeProtected ? ", write-protected" : "");
+        return true;
+    }
+
     ImageFormat fmt;
     int tracks;
     if (ext == "nib" || (data.size() % NIB_TRACK_BYTES == 0 && data.size() / NIB_TRACK_BYTES >= 35 &&
@@ -197,7 +222,9 @@ bool DiskII::loadDisk(int d, const std::string& filename, bool writeProtect) {
 
     flush(d);
     Drive& drv = drives[d];
+    int keepHt = drv.halfTrack;
     drv = Drive();
+    drv.halfTrack = keepHt;
     drv.path = filename;
     drv.format = fmt;
     drv.numTracks = tracks;
@@ -225,7 +252,9 @@ bool DiskII::flush(int d) {
     drv.dirty = false;
     if (drv.writeProtected) return true;
 
-    if (drv.format == FORMAT_NIB) {
+    if (drv.format == FORMAT_WOZ) {
+        return saveWoz(drv);
+    } else if (drv.format == FORMAT_NIB) {
         drv.image = drv.nibbles;
     } else {
         for (int t = 0; t < drv.numTracks; t++) {
@@ -260,6 +289,7 @@ void DiskII::eject(int d) {
 // Controller
 
 void DiskII::setPhase(int phase, bool on) {
+    if (isWoz()) wozAdvance();
     if (on) phases |= (1 << phase);
     else phases &= ~(1 << phase);
 
@@ -322,6 +352,9 @@ void DiskII::updateMotor() {
 
 uint8_t DiskII::io(uint8_t off, bool isWrite, uint8_t value) {
     updateMotor();
+    // Bring the bitstream up to date before any state change
+    if (isWoz()) wozAdvance();
+    else wozLastCycle = now();
     switch (off) {
     case 0x0: case 0x1: case 0x2: case 0x3:
     case 0x4: case 0x5: case 0x6: case 0x7:
@@ -332,8 +365,8 @@ uint8_t DiskII::io(uint8_t off, bool isWrite, uint8_t value) {
         if (motorOn && motorOffCycle == 0) motorOffCycle = now() + 1000000;
         break;
     case 0x9: motorOn = true; motorOffCycle = 0; break;
-    case 0xA: curDrive = 0; break;
-    case 0xB: curDrive = 1; break;
+    case 0xA: curDrive = 0; wozLastCycle = now(); break;
+    case 0xB: curDrive = 1; wozLastCycle = now(); break;
     case 0xC: q6 = false; break;
     case 0xD: q6 = true; break;
     case 0xE: q7 = false; break;
@@ -342,8 +375,11 @@ uint8_t DiskII::io(uint8_t off, bool isWrite, uint8_t value) {
 
     if (isWrite && q6 && q7 && (off & 1)) {
         latch = value;  // load data register for writing
+        writeReg = value;
         return 0;
     }
+
+    if (off == 0xC && isWoz()) return q7 ? latch : wozRead();
 
     if (off == 0xC) {
         if (q7) {
@@ -361,4 +397,215 @@ uint8_t DiskII::io(uint8_t off, bool isWrite, uint8_t value) {
         return latch;
     }
     return 0;
+}
+
+// ---------------------------------------------------------------------------
+// WOZ bitstream support
+//
+// WOZ images store the raw bits of each track, so copy protection that
+// depends on sync patterns, bit slips, track lengths, half tracks or timing
+// works. The disk spins in real time: one bit cell every ~4 CPU cycles. Bits
+// go through a simplified model of the controller's logic state sequencer:
+// leading zeros are ignored, a byte is complete when bit 7 is set, and the
+// completed byte stays readable for about two bit cells.
+
+static uint32_t crc32(const uint8_t* p, size_t n) {
+    static uint32_t table[256];
+    static bool init = false;
+    if (!init) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        init = true;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+static uint32_t rd32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint16_t rd16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+
+bool DiskII::loadWoz(Drive& drv, const std::vector<uint8_t>& data, std::string& err) {
+    if (data[4] != 0xFF || data[5] != 0x0A || data[6] != 0x0D || data[7] != 0x0A) {
+        err = "bad header";
+        return false;
+    }
+    int version = data[3] - '0';
+    uint32_t storedCrc = rd32(&data[8]);
+    if (storedCrc != 0 && storedCrc != crc32(&data[12], data.size() - 12)) {
+        err = "CRC mismatch (file is damaged)";
+        return false;
+    }
+
+    bool haveInfo = false, haveTmap = false, haveTrks = false;
+    memset(drv.tmap, 0xFF, sizeof(drv.tmap));
+    size_t pos = 12;
+    while (pos + 8 <= data.size()) {
+        uint32_t id = rd32(&data[pos]);
+        uint32_t size = rd32(&data[pos + 4]);
+        size_t body = pos + 8;
+        if (body + size > data.size()) break;
+        const uint8_t* b = &data[body];
+        if (id == 0x4F464E49) {  // "INFO"
+            if (b[1] != 1) {
+                err = "not a 5.25-inch disk";
+                return false;
+            }
+            drv.writeProtected = b[2] != 0;
+            if (version >= 2 && size > 39 && b[39] != 0) drv.cyclesPerBit = b[39] / 8.0;  // 125 ns units
+            haveInfo = true;
+        } else if (id == 0x50414D54) {  // "TMAP"
+            memcpy(drv.tmap, b, std::min<uint32_t>(size, 160));
+            haveTmap = true;
+        } else if (id == 0x534B5254) {  // "TRKS"
+            if (version == 1) {
+                const size_t REC = 6656;
+                for (size_t i = 0; i + REC <= size; i += REC) {
+                    WozTrack t;
+                    t.bitCount = rd16(b + i + 6648);
+                    t.fileOffset = body + i;
+                    size_t bytes = std::min<size_t>((t.bitCount + 7) / 8, 6646);
+                    t.bits.assign(b + i, b + i + bytes);
+                    drv.wozTracks.push_back(t);
+                }
+            } else {
+                for (int i = 0; i < 160 && (size_t)i * 8 + 8 <= size; i++) {
+                    uint16_t startBlock = rd16(b + i * 8);
+                    uint16_t blockCount = rd16(b + i * 8 + 2);
+                    uint32_t bitCount = rd32(b + i * 8 + 4);
+                    WozTrack t;
+                    if (startBlock && blockCount && bitCount) {
+                        size_t off = (size_t)startBlock * 512;
+                        size_t bytes = (bitCount + 7) / 8;
+                        if (off + bytes > data.size()) {
+                            err = "track data out of range";
+                            return false;
+                        }
+                        t.bitCount = bitCount;
+                        t.fileOffset = off;
+                        t.bits.assign(&data[off], &data[off] + bytes);
+                    }
+                    drv.wozTracks.push_back(t);
+                }
+            }
+            haveTrks = true;
+        }
+        pos = body + size;
+    }
+    if (!haveInfo || !haveTmap || !haveTrks) {
+        err = "missing INFO/TMAP/TRKS chunk";
+        return false;
+    }
+    drv.numTracks = 35;
+    return true;
+}
+
+bool DiskII::saveWoz(Drive& drv) {
+    std::vector<uint8_t>& f = drv.image;
+    for (const WozTrack& t : drv.wozTracks) {
+        if (t.bitCount && t.fileOffset + t.bits.size() <= f.size())
+            memcpy(&f[t.fileOffset], t.bits.data(), t.bits.size());
+    }
+    uint32_t c = crc32(&f[12], f.size() - 12);
+    f[8] = c & 0xFF; f[9] = (c >> 8) & 0xFF; f[10] = (c >> 16) & 0xFF; f[11] = c >> 24;
+    std::ofstream out(drv.path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        fprintf(stderr, "Failed to save disk image: %s\n", drv.path.c_str());
+        return false;
+    }
+    out.write((const char*)f.data(), f.size());
+    return (bool)out;
+}
+
+DiskII::WozTrack* DiskII::wozCurrentTrack() {
+    Drive& drv = drives[curDrive];
+    int quarter = drv.halfTrack * 2;
+    if (quarter >= 160) return nullptr;
+    int idx = drv.tmap[quarter];
+    if (idx == 0xFF || idx >= (int)drv.wozTracks.size() || drv.wozTracks[idx].bitCount == 0) return nullptr;
+    WozTrack* t = &drv.wozTracks[idx];
+    if (idx != drv.lastTrackIndex) {
+        // Keep the same angular position when moving to a track of different length
+        if (drv.lastTrackIndex >= 0 && drv.lastTrackIndex < (int)drv.wozTracks.size()) {
+            uint32_t oldLen = drv.wozTracks[drv.lastTrackIndex].bitCount;
+            if (oldLen) drv.bitPos = (uint32_t)((uint64_t)drv.bitPos * t->bitCount / oldLen);
+        }
+        drv.lastTrackIndex = idx;
+    }
+    if (drv.bitPos >= t->bitCount) drv.bitPos %= t->bitCount;
+    return t;
+}
+
+void DiskII::wozAdvance() {
+    uint64_t t = now();
+    Drive& drv = drives[curDrive];
+    if (!isMotorOn() || t <= wozLastCycle) {
+        wozLastCycle = t;
+        return;
+    }
+    double elapsed = (double)(t - wozLastCycle) + wozBitFrac;
+    wozLastCycle = t;
+    double cpb = drv.cyclesPerBit;
+    uint64_t nbits = (uint64_t)(elapsed / cpb);
+    wozBitFrac = elapsed - nbits * cpb;
+    if (!nbits) return;
+
+    WozTrack* trk = wozCurrentTrack();
+    uint32_t len = trk ? trk->bitCount : 51200;
+    // Long idle stretches: skip ahead, only simulating the last few bytes
+    if (nbits > 256) {
+        uint64_t skip = nbits - 256;
+        drv.bitPos = (uint32_t)((drv.bitPos + skip) % len);
+        nbits = 256;
+    }
+
+    for (uint64_t i = 0; i < nbits; i++) {
+        uint64_t bitCycle = t - (uint64_t)((nbits - 1 - i) * cpb);
+        if (q7) {
+            // Write mode: shift the data register out one bit per bit cell
+            int bit = writeReg >> 7;
+            writeReg <<= 1;
+            if (trk && !drv.writeProtected) {
+                uint8_t& byte = trk->bits[drv.bitPos >> 3];
+                uint8_t mask = 0x80 >> (drv.bitPos & 7);
+                byte = bit ? (byte | mask) : (byte & ~mask);
+                drv.dirty = true;
+            }
+            drv.bitPos = (drv.bitPos + 1) % len;
+            continue;
+        }
+
+        int raw = 0;
+        if (trk) raw = (trk->bits[drv.bitPos >> 3] >> (7 - (drv.bitPos & 7))) & 1;
+        drv.bitPos = (drv.bitPos + 1) % len;
+
+        // MC3470 behaviour: long runs of zeros produce random "fake" bits
+        headWindow = ((headWindow << 1) | raw) & 0x0F;
+        int bit;
+        if (headWindow != 0) {
+            bit = (headWindow >> 1) & 1;
+        } else {
+            noise = noise * 1103515245 + 12345;
+            bit = ((noise >> 16) % 10) < 3;
+        }
+
+        shiftReg = (uint8_t)((shiftReg << 1) | bit);
+        if (shiftReg & 0x80) {
+            latch = shiftReg;
+            latchCycle = bitCycle;
+            shiftReg = 0;
+        }
+    }
+}
+
+uint8_t DiskII::wozRead() {
+    if (!isMotorOn()) return latch;
+    // A completed byte is held for about two bit cells, then the register
+    // shows the next byte shifting in (bit 7 clear).
+    double hold = drives[curDrive].cyclesPerBit * 2;
+    if ((latch & 0x80) && (double)(now() - latchCycle) < hold) return latch;
+    return shiftReg;
 }

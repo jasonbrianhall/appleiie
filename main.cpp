@@ -245,8 +245,8 @@ static void insert_disk_dialog(int drive) {
         drive == 0 ? "Insert Disk in Drive 1" : "Insert Disk in Drive 2", GTK_WINDOW(g_window),
         GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
     GtkFileFilter* f = gtk_file_filter_new();
-    gtk_file_filter_set_name(f, "Disk images (*.dsk, *.do, *.po, *.nib)");
-    for (const char* p : {"*.dsk", "*.DSK", "*.do", "*.DO", "*.po", "*.PO", "*.nib", "*.NIB"})
+    gtk_file_filter_set_name(f, "Disk images (*.dsk, *.do, *.po, *.nib, *.woz)");
+    for (const char* p : {"*.dsk", "*.DSK", "*.do", "*.DO", "*.po", "*.PO", "*.nib", "*.NIB", "*.woz", "*.WOZ"})
         gtk_file_filter_add_pattern(f, p);
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), f);
     GtkFileFilter* all = gtk_file_filter_new();
@@ -626,7 +626,7 @@ static void usage(const char* prog) {
     std::cerr
         << "Usage: " << prog << " [options] <rom.bin> [disk1] [disk2]\n\n"
         << "ROM:   12K Apple ][/][+ ROM or 16K Apple //e (enhanced) ROM\n"
-        << "Disks: .dsk / .do (DOS 3.3 order), .po (ProDOS order), .nib\n\n"
+        << "Disks: .dsk / .do (DOS 3.3 order), .po (ProDOS order), .nib, .woz\n\n"
         << "Options:\n"
         << "  -ncurses             Text-only terminal frontend\n"
         << "  -input FILE          Type the contents of FILE (e.g. a BASIC listing)\n"

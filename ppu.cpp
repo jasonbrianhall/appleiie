@@ -285,6 +285,7 @@ void AppleIIVideo::renderDoubleHiresLine(int line) {
     }
     for (int g = 0; g < 140; g++) {
         int c = dots[g * 4] | (dots[g * 4 + 1] << 1) | (dots[g * 4 + 2] << 2) | (dots[g * 4 + 3] << 3);
+        c = ((c << 1) | (c >> 3)) & 0x0F;  // the dot stream is one dot out of phase with lo-res colours
         for (int k = 0; k < 4; k++) putPixel(g * 4 + k, line, PALETTE[c]);
     }
 }
