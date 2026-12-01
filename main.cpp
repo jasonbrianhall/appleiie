@@ -1,9 +1,5 @@
-#include "cpu.h"
-#include "disk.h"
+#include "emulator.h"
 #include "joystick.h"
-#include "memory.h"
-#include "ppu.h"
-#include "speaker.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,186 +14,21 @@
 
 std::ofstream debugLog;
 
-static const double CPU_HZ = 1020484.0;      // NTSC Apple II clock
-static const uint64_t CYCLES_PER_FRAME = 17030;  // 262 lines x 65 cycles
-
-// ---------------------------------------------------------------------------
-// The machine
-
-class Emulator {
-public:
-    AppleIIMemory mem;
-    AppleIIVideo video{&mem};
-    AppleIIKeyboard keyboard;
-    DiskII disk;
-    Speaker speaker;
-    CPU6502 cpu{&mem};
-    HostJoystick joystick;
-    bool appleKey[2] = {false, false};  // Open/Closed Apple held on the keyboard
-
-    bool warp = false;          // run as fast as possible
-    bool fastDisk = true;       // run at full speed while a drive motor is on
-    bool capsLock = true;       // force typed letters to upper case
-    bool running = true;
-    std::deque<uint16_t> typeQueue;   // 0x100 = pause one second
-    uint64_t typePauseUntil = 0;
-
-    Emulator() {
-        mem.video = &video;
-        mem.keyboard = &keyboard;
-        mem.disk = &disk;
-        mem.speaker = &speaker;
-        mem.cycles = &cpu.totalCycles;
-        disk.cycles = &cpu.totalCycles;
-    }
-
-    bool loadROM(const std::string& path) {
-        std::string err;
-        if (!mem.loadROM(path, err)) {
-            std::cerr << "Error loading ROM: " << err << "\n";
-            return false;
-        }
-        cpu.is65C02 = mem.model == AppleModel::APPLE_IIE_ENHANCED;
-        static const char* names[] = {"Apple ][+", "Apple //e", "Apple //e (enhanced)"};
-        printf("ROM: %s -> %s\n", path.c_str(), names[(int)mem.model]);
-        return true;
-    }
-
-    const char* modelName() const {
-        switch (mem.model) {
-        case AppleModel::APPLE_II_PLUS: return "Apple ][+";
-        case AppleModel::APPLE_IIE: return "Apple //e";
-        default: return "Apple //e Enhanced";
-        }
-    }
-
-    void powerCycle() {
-        mem.powerOn();
-        video.text = true;
-        video.mixed = video.page2 = video.hires = false;
-        cpu.regA = cpu.regX = cpu.regY = 0;
-        cpu.regSP = 0xFF;
-        cpu.regP = 0x24;
-        cpu.reset();
-    }
-
-    void ctrlReset() {
-        mem.reset();
-        cpu.reset();
-    }
-
-    void typeText(const std::string& s) {
-        for (size_t i = 0; i < s.size(); i++) {
-            char c = s[i];
-            if (c == '\\' && i + 1 < s.size() && s[i + 1] == 'n') {
-                typeQueue.push_back('\r');
-                i++;
-            } else if (c == '\\' && i + 1 < s.size() && s[i + 1] == 'p') {
-                typeQueue.push_back(0x100);
-                i++;
-            } else if (c == '\n' || c == '\r') {
-                if (c == '\r' && i + 1 < s.size() && s[i + 1] == '\n') i++;
-                typeQueue.push_back('\r');
-            } else if (c == '\t') {
-                typeQueue.push_back(' ');
-            } else if ((unsigned char)c >= 32 && (unsigned char)c < 127) {
-                typeQueue.push_back(applyCaps((uint8_t)c));
-            }
-        }
-    }
-
-    uint8_t applyCaps(uint8_t c) const {
-        if ((capsLock || mem.model == AppleModel::APPLE_II_PLUS) && c >= 'a' && c <= 'z') return c - 32;
-        return c;
-    }
-
-    void pressKey(uint8_t c) {
-        keyboard.injectKey(c);
-    }
-
-    // Run the CPU for the given number of cycles
-    void run(uint64_t n) {
-        uint64_t target = cpu.totalCycles + n;
-        while (cpu.totalCycles < target) {
-            // Feed queued/pasted text once the program has read the last key
-            if (!typeQueue.empty() && typeQueue.front() == 0x100 && cpu.totalCycles >= typePauseUntil) {
-                typeQueue.pop_front();
-                typePauseUntil = cpu.totalCycles + (uint64_t)CPU_HZ;
-            }
-            if (!typeQueue.empty() && cpu.totalCycles >= typePauseUntil && keyboard.waitingForKey()) {
-                keyboard.injectKey((uint8_t)typeQueue.front());
-                typeQueue.pop_front();
-            }
-            for (int i = 0; i < 64 && cpu.totalCycles < target; i++) cpu.executeInstruction();
-        }
-        disk.updateMotor();
-    }
-
-    bool fullSpeed() const { return warp || (fastDisk && disk.isMotorOn()); }
-
-    uint64_t frameCount() const { return cpu.totalCycles / CYCLES_PER_FRAME; }
-
-    // Copy joystick and Apple-key state to the game port. With no joystick
-    // the paddle inputs read like an empty port (timer runs to the maximum).
-    void updateGamePort() {
-        joystick.poll();
-        bool js = joystick.connected();
-        for (int i = 0; i < 4; i++) mem.paddle[i] = js ? joystick.paddle[i] : 255;
-        mem.button[0] = appleKey[0] || (js && joystick.button[0]);
-        mem.button[1] = appleKey[1] || (js && joystick.button[1]);
-        mem.button[2] = js && joystick.button[2];
-    }
-
-    // Advance emulation by wall-clock time elapsed (seconds).
-    void advance(double seconds, double maxWallSeconds) {
-        updateGamePort();
-        if (fullSpeed()) {
-            auto start = std::chrono::steady_clock::now();
-            do {
-                run(CYCLES_PER_FRAME);
-            } while (fullSpeed() &&
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < maxWallSeconds);
-            speaker.update(cpu.totalCycles, CPU_HZ, true);
-        } else {
-            seconds = std::min(seconds, 0.1);
-            run((uint64_t)(seconds * CPU_HZ));
-            speaker.update(cpu.totalCycles, CPU_HZ, false);
-        }
-    }
-
-    std::string screenText() const {
-        std::string out;
-        int cols = video.textColumns();
-        for (int r = 0; r < 24; r++) {
-            std::string line;
-            for (int c = 0; c < cols; c++) line += video.textCharAt(r, c);
-            line.erase(line.find_last_not_of(' ') + 1);
-            out += line + "\n";
-        }
-        return out;
-    }
-
-    std::string statusText() const {
-        std::string s = modelName();
-        for (int d = 0; d < 2; d++) {
-            const DiskII::Drive& drv = disk.drive(d);
-            s += "  |  D" + std::to_string(d + 1) + ": ";
-            if (drv.loaded) {
-                std::string name = drv.path.substr(drv.path.find_last_of("/\\") + 1);
-                s += name;
-                if (drv.writeProtected) s += " (WP)";
-            } else {
-                s += "empty";
-            }
-            if (disk.isMotorOn() && disk.currentDrive() == d) s += " [T" + std::to_string(disk.currentTrack(d)) + "]";
-        }
-        if (joystick.connected()) s += "  |  Joystick";
-        if (warp) s += "  |  WARP";
-        return s;
-    }
-};
 
 static Emulator* g_emu = nullptr;
+static HostJoystick g_joystick;
+
+static double wallClockSeconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Read the Linux joystick and hand its state to the emulated game port
+static void pollJoystick(Emulator& e) {
+    g_joystick.poll();
+    e.joyConnected = g_joystick.connected();
+    for (int i = 0; i < 4; i++) e.joyPaddle[i] = g_joystick.paddle[i];
+    for (int i = 0; i < 3; i++) e.joyButton[i] = g_joystick.button[i];
+}
 
 // ---------------------------------------------------------------------------
 // GTK frontend
@@ -258,6 +89,7 @@ static gboolean cpu_tick(gpointer) {
     auto now = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(now - g_lastTick).count();
     g_lastTick = now;
+    pollJoystick(e);
     e.advance(elapsed, 0.008);  // in warp, spend at most ~8 ms per tick
     gtk_widget_queue_draw(g_drawing);
     update_title();
@@ -566,6 +398,7 @@ static void runNCurses() {
         auto now = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(now - last).count();
         last = now;
+        pollJoystick(e);
         e.advance(elapsed, 0.015);
 
         erase();
@@ -693,6 +526,7 @@ int main(int argc, char* argv[]) {
 
     static Emulator emu;
     g_emu = &emu;
+    emu.wallClock = wallClockSeconds;
     if (!emu.loadROM(rom)) return 1;
     for (size_t d = 0; d < disks.size() && d < 2; d++) {
         if (!emu.disk.loadDisk((int)d, disks[d], writeProtect))

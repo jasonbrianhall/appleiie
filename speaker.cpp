@@ -1,18 +1,40 @@
 #include "speaker.h"
 #include <algorithm>
-#include <chrono>
 
 #ifdef WITH_AUDIO
+#include <chrono>
 #include <pulse/error.h>
 #include <pulse/simple.h>
+#define RING_LOCK std::lock_guard<std::mutex> lock(mtx)
+#else
+#define RING_LOCK
 #endif
 
-static const size_t RING_SIZE = Speaker::SAMPLE_RATE;           // 1 second
-static const size_t MAX_LATENCY = Speaker::SAMPLE_RATE / 8;     // 125 ms
-
-Speaker::Speaker() : ring(RING_SIZE, 0) {}
+Speaker::Speaker(int sampleRate) : rate(sampleRate) {
+    ring.assign(rate, 0);         // 1 second
+    maxLatency = rate / 8;        // 125 ms
+}
 
 Speaker::~Speaker() { stop(); }
+
+void Speaker::enableExternalOutput(int sampleRate) {
+    rate = sampleRate;
+    ring.assign(rate, 0);
+    maxLatency = rate / 8;
+    ringRead = ringWrite = ringCount = 0;
+    outputOn = true;
+}
+
+size_t Speaker::readSamples(int16_t* out, size_t max) {
+    RING_LOCK;
+    size_t n = 0;
+    while (n < max && ringCount > 0) {
+        out[n++] = ring[ringRead];
+        ringRead = (ringRead + 1) % ring.size();
+        ringCount--;
+    }
+    return n;
+}
 
 bool Speaker::start() {
 #ifdef WITH_AUDIO
@@ -20,10 +42,10 @@ bool Speaker::start() {
     pa_sample_spec ss;
     ss.format = PA_SAMPLE_S16LE;
     ss.channels = 1;
-    ss.rate = SAMPLE_RATE;
+    ss.rate = rate;
     pa_buffer_attr attr;
     attr.maxlength = (uint32_t)-1;
-    attr.tlength = SAMPLE_RATE * 2 / 20;  // ~50 ms
+    attr.tlength = rate * 2 / 20;  // ~50 ms
     attr.prebuf = (uint32_t)-1;
     attr.minreq = (uint32_t)-1;
     attr.fragsize = (uint32_t)-1;
@@ -33,6 +55,7 @@ bool Speaker::start() {
     if (!s) return false;
     pa = s;
     running = true;
+    outputOn = true;
     thread = std::thread(&Speaker::audioThread, this);
     return true;
 #else
@@ -41,25 +64,26 @@ bool Speaker::start() {
 }
 
 void Speaker::stop() {
+#ifdef WITH_AUDIO
     if (!running) return;
     running = false;
     if (thread.joinable()) thread.join();
-#ifdef WITH_AUDIO
     if (pa) {
         pa_simple_free((pa_simple*)pa);
         pa = nullptr;
     }
+    outputOn = false;
 #endif
 }
 
 void Speaker::push(int16_t s) {
-    std::lock_guard<std::mutex> lock(mtx);
-    if (ringCount >= MAX_LATENCY) {  // drop oldest to bound latency
-        ringRead = (ringRead + 1) % RING_SIZE;
+    RING_LOCK;
+    if (ringCount >= maxLatency) {  // drop oldest to bound latency
+        ringRead = (ringRead + 1) % ring.size();
         ringCount--;
     }
     ring[ringWrite] = s;
-    ringWrite = (ringWrite + 1) % RING_SIZE;
+    ringWrite = (ringWrite + 1) % ring.size();
     ringCount++;
 }
 
@@ -68,7 +92,7 @@ void Speaker::update(uint64_t endCycle, double cpuHz, bool discard) {
         sampleCycle = (double)endCycle;
         haveStart = true;
     }
-    if (!running || discard || muted) {
+    if (!outputOn || discard || muted) {
         // Keep the level in sync but generate nothing
         if (toggles.size() & 1) level = !level;
         toggles.clear();
@@ -76,7 +100,7 @@ void Speaker::update(uint64_t endCycle, double cpuHz, bool discard) {
         return;
     }
 
-    const double cyclesPerSample = cpuHz / SAMPLE_RATE;
+    const double cyclesPerSample = cpuHz / rate;
     size_t ti = 0;
     while (sampleCycle + cyclesPerSample <= (double)endCycle) {
         double s0 = sampleCycle, s1 = sampleCycle + cyclesPerSample;
@@ -100,20 +124,12 @@ void Speaker::update(uint64_t endCycle, double cpuHz, bool discard) {
     toggles.erase(toggles.begin(), toggles.begin() + ti);
 }
 
-void Speaker::audioThread() {
 #ifdef WITH_AUDIO
+void Speaker::audioThread() {
     const size_t CHUNK = 256;
     int16_t buf[CHUNK];
     while (running) {
-        size_t n = 0;
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            while (n < CHUNK && ringCount > 0) {
-                buf[n++] = ring[ringRead];
-                ringRead = (ringRead + 1) % RING_SIZE;
-                ringCount--;
-            }
-        }
+        size_t n = readSamples(buf, CHUNK);
         // Underflow: pad with silence (the last level decays to 0 anyway)
         while (n < CHUNK) buf[n++] = 0;
         int err;
@@ -121,5 +137,5 @@ void Speaker::audioThread() {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
-#endif
 }
+#endif
