@@ -101,6 +101,13 @@ marked "SDLPoP-DOS"), plus one change of ours, marked "appleiie-DOS":
     real hardware that can stall while a protected-mode program runs, which
     froze SDL_GetTicks()/SDL_Delay() and left a blank screen. A 486 (no TSC)
     still uses uclock(). Help > About shows which clock is in use.
+  * src/joystick/dos/SDL_sysjoystick.c -- gameport axes are timed with that
+    clock (in microseconds) instead of uclock(), each axis reports the
+    median of its last three readings, the centre is the median of the
+    first five, and the range (starting at a standard stick's 24-1124 us)
+    only widens when a new extreme is seen twice running. One bad reading
+    -- which uclock() produced under vmdos -- used to wreck the calibration
+    for good and send the stick haywire.
 
 The program is `../main_sdl.cpp` and `../sdl_gui.cpp` (the SDL3 frontend,
 which also builds on Linux/Windows/macOS) plus the emulator core in `..`.
