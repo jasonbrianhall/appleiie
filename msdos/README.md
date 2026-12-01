@@ -3,8 +3,9 @@ Apple IIe Emulator for MS-DOS
 
 The emulator built as a 32-bit protected-mode (DPMI) DOS program with
 SDL3's DOS port: VESA/VGA video, Sound Blaster, keyboard and gameport
-joystick. It is the same emulator as on Linux: Apple ][+, //e and enhanced
-//e, Disk II with .dsk/.do/.po/.nib and .woz (copy-protected) disks.
+joystick, with menus like WarpNES's. It is the same emulator as on Linux:
+Apple ][+, //e and enhanced //e, Disk II with .dsk/.do/.po/.nib and .woz
+(copy-protected) disks.
 
 
 Running it
@@ -33,20 +34,33 @@ To pick the video mode, set APPLE_VIDEO=WIDTHxHEIGHTxBITS:
     SET APPLE_VIDEO=640x480x16      VESA 640x480, 65536 colours
 
 
-Keys
-----
+Menus and keys
+--------------
 
-    F1          help line
-    F3 / F4     insert disk in drive 1 / 2 (file browser; Del ejects)
+Press F10 (or move the mouse and click, or right-click) for the menu bar:
+
+    File      Insert Disk 1 / 2..., Eject, Save Screenshot, Exit
+    Machine   Reset, Power Cycle, Warp Speed, Fast Disk Access,
+              Caps Lock, Sound
+    Video     Color / Green / Amber / White monitor, Scanlines
+    Help      Keys, About
+
+Use the arrow keys and Enter (or the mouse); Esc closes. The Apple is
+paused while a menu or dialog is open. Shortcuts:
+
+    F1          keys
+    F3 / F4     insert disk in drive 1 / 2 (Del in the list ejects)
     F5          colour / green / amber / white monitor
     F6          scanlines
     F8          warp speed
     F9          sound on/off
-    F10         screenshot (SNAP0000.BMP, ...)
+    F10         menus
     F12         reset (Ctrl-Reset);  Ctrl+F12 power cycle
     Alt         Left = Open Apple, Right = Closed Apple
     Caps Lock   Apple caps lock (on at start)
-    Ctrl+Q      quit
+    Ctrl+Q      exit
+
+Screenshots (File > Save Screenshot) are saved as SNAP0000.BMP, ...
 
 The emulator runs at full speed while a drive motor is on, so disks load
 quickly.

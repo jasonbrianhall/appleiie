@@ -289,7 +289,7 @@ $(SDL3_LIB): $(SDL_OBJS)
 CXXFLAGS = -std=gnu++17 -O2 -march=i486 -mtune=i586 -Wall -I$(SDL)/include
 LDFLAGS  = -s
 
-EMU_SRCS = main_sdl.cpp instructions.cpp memory.cpp disk.cpp ppu.cpp speaker.cpp
+EMU_SRCS = main_sdl.cpp sdl_gui.cpp instructions.cpp memory.cpp disk.cpp ppu.cpp speaker.cpp
 EMU_OBJS = $(addprefix $(BUILD)/obj/,$(EMU_SRCS:.cpp=.o))
 HDRS     = $(wildcard $(SRC)/*.h)
 

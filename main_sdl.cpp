@@ -2,13 +2,14 @@
 // SDL3's DOS port: VESA/VGA video, Sound Blaster, keyboard, gameport).
 //
 // The Apple screen (560x384) is put straight on the window surface (there is
-// no SDL renderer on DOS). Disks are chosen with a built-in file browser.
+// no SDL renderer on DOS). Menus and dialogs are drawn by sdl_gui.cpp
+// (F10, or the mouse).
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
-#include "charset.h"
 #include "emulator.h"
+#include "sdl_gui.h"
 
 #include <algorithm>
 #include <cctype>
@@ -38,50 +39,43 @@ static bool needClear = true;
 static double wallClock() { return SDL_GetTicksNS() / 1e9; }
 
 // ---------------------------------------------------------------------------
-// On-screen text (80x24 grid of 7x16 cells over the framebuffer)
+// Menus and dialogs (sdl_gui.cpp)
 
-static void drawChar(int col, int row, char ch, uint32_t fg, uint32_t bg) {
-    if (col < 0 || col >= 80 || row < 0 || row >= 24) return;
-    unsigned c = (unsigned char)ch;
-    if (c < 0x20 || c > 0x7F) c = '?';
-    const uint8_t* glyph = CHARSET[c - 0x20];
-    uint32_t* fb = emu->video.framebuffer;
-    for (int y = 0; y < 16; y++) {
-        uint8_t bits = glyph[y >> 1];
-        uint32_t* p = &fb[(row * 16 + y) * FBW + col * 7];
-        for (int x = 0; x < 7; x++) p[x] = ((bits >> x) & 1) ? fg : bg;
+class Host : public GuiHost {
+public:
+    Emulator& emu() override { return *::emu; }
+    void quit() override { quitRequested = true; }
+    void screenshot() override;
+    bool canPaste() override { return !IS_DOS; }
+    void paste() override {
+        if (SDL_HasClipboardText()) {
+            char* t = SDL_GetClipboardText();
+            ::emu->typeText(t);
+            SDL_free(t);
+        }
     }
-}
+    bool canFullscreen() override { return !IS_DOS; }
+    bool isFullscreen() override { return (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0; }
+    void toggleFullscreen() override {
+        SDL_SetWindowFullscreen(window, !isFullscreen());
+        needClear = true;
+    }
+    bool drawsOwnCursor() override { return IS_DOS; }
+    std::string joystickName() override { return joystick ? SDL_GetJoystickName(joystick) : ""; }
+    std::string videoModeName() override {
+        SDL_Surface* s = SDL_GetWindowSurface(window);
+        if (!s) return "";
+        return std::to_string(s->w) + "x" + std::to_string(s->h) + ", " +
+               std::to_string(SDL_BITSPERPIXEL(s->format)) + "-bit";
+    }
+};
+static Host host;
+static Gui* gui = nullptr;
 
-static void drawText(int col, int row, const std::string& s, uint32_t fg = 0xFFFFFF, uint32_t bg = 0x202060) {
-    for (size_t i = 0; i < s.size(); i++) drawChar(col + (int)i, row, s[i], fg, bg);
-}
-
-static std::string fit(const std::string& s, size_t width) {
-    if (s.size() <= width) return s + std::string(width - s.size(), ' ');
-    return s.substr(0, width);
-}
-
-// Transient message on the bottom line
-static std::string osdText;
-static double osdUntil = 0;
-static void message(const std::string& s, double seconds = 2.5) {
-    osdText = s;
-    osdUntil = wallClock() + seconds;
+static void message(const std::string& s) {
     SDL_Log("%s", s.c_str());
+    if (gui) gui->toast(s, SDL_GetTicks());
 }
-
-// ---------------------------------------------------------------------------
-// Disk file browser
-
-struct Browser {
-    bool open = false;
-    int drive = 0;
-    std::string dir = ".";
-    struct Entry { std::string name; bool isDir; };
-    std::vector<Entry> entries;
-    int sel = 0, top = 0;
-} browser;
 
 static bool isDiskImage(const std::string& name) {
     size_t dot = name.find_last_of('.');
@@ -91,123 +85,11 @@ static bool isDiskImage(const std::string& name) {
     return e == "dsk" || e == "do" || e == "po" || e == "nib" || e == "woz";
 }
 
-static std::string joinPath(const std::string& dir, const std::string& name) {
-    if (dir.empty() || dir == ".") return name;
-    char last = dir.back();
-    return (last == '/' || last == '\\' || last == ':') ? dir + name : dir + "/" + name;
-}
-
-static SDL_EnumerationResult SDLCALL enumCb(void* ud, const char* dirname, const char* fname) {
-    std::vector<Browser::Entry>* list = (std::vector<Browser::Entry>*)ud;
-    std::string name = fname;
-    if (name == "." || name == "..") return SDL_ENUM_CONTINUE;
-    std::string full = std::string(dirname) + name;
-    SDL_PathInfo info;
-    bool isDir = SDL_GetPathInfo(full.c_str(), &info) && info.type == SDL_PATHTYPE_DIRECTORY;
-    if (isDir || isDiskImage(name)) list->push_back({name, isDir});
-    return SDL_ENUM_CONTINUE;
-}
-
-static void browserLoad(const std::string& dir) {
-    browser.dir = dir;
-    browser.entries.clear();
-    browser.entries.push_back({"..", true});
-    std::vector<Browser::Entry> found;
-    SDL_EnumerateDirectory(dir.c_str(), enumCb, &found);
-    std::sort(found.begin(), found.end(), [](const Browser::Entry& a, const Browser::Entry& b) {
-        if (a.isDir != b.isDir) return a.isDir;
-        return SDL_strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
-    });
-    browser.entries.insert(browser.entries.end(), found.begin(), found.end());
-    browser.sel = browser.entries.size() > 1 ? 1 : 0;
-    browser.top = 0;
-}
-
-static void browserOpen(int drive) {
-    browser.open = true;
-    browser.drive = drive;
-    browserLoad(browser.dir);
-}
-
-static std::string parentDir(const std::string& dir) {
-    if (dir == ".") return "..";
-    size_t slash = dir.find_last_of("/\\");
-    std::string last = slash == std::string::npos ? dir : dir.substr(slash + 1);
-    if (last == "..") return dir + "/..";
-    return slash == std::string::npos ? "." : dir.substr(0, slash);
-}
-
-static void browserActivate() {
-    if (browser.entries.empty()) return;
-    const Browser::Entry& e = browser.entries[browser.sel];
-    if (e.isDir) {
-        browserLoad(e.name == ".." ? parentDir(browser.dir) : joinPath(browser.dir, e.name));
-        return;
-    }
-    std::string path = joinPath(browser.dir, e.name);
-    if (emu->disk.loadDisk(browser.drive, path))
-        message("Drive " + std::to_string(browser.drive + 1) + ": " + e.name);
-    else
-        message("Could not load " + e.name);
-    browser.open = false;
-    needClear = true;
-}
-
-static void browserKey(SDL_Keycode k) {
-    int n = (int)browser.entries.size();
-    const int ROWS = 18;
-    switch (k) {
-    case SDLK_ESCAPE: browser.open = false; needClear = true; return;
-    case SDLK_UP: browser.sel = std::max(0, browser.sel - 1); break;
-    case SDLK_DOWN: browser.sel = std::min(n - 1, browser.sel + 1); break;
-    case SDLK_PAGEUP: browser.sel = std::max(0, browser.sel - ROWS); break;
-    case SDLK_PAGEDOWN: browser.sel = std::min(n - 1, browser.sel + ROWS); break;
-    case SDLK_HOME: browser.sel = 0; break;
-    case SDLK_END: browser.sel = n - 1; break;
-    case SDLK_RETURN: case SDLK_KP_ENTER: browserActivate(); return;
-    case SDLK_BACKSPACE: browserLoad(parentDir(browser.dir)); return;
-    case SDLK_DELETE:
-        emu->disk.eject(browser.drive);
-        message("Drive " + std::to_string(browser.drive + 1) + " ejected");
-        browser.open = false;
-        needClear = true;
-        return;
-    default:
-        if (k >= 'a' && k <= 'z') {  // jump to the next entry starting with that letter
-            for (int i = 1; i <= n; i++) {
-                int j = (browser.sel + i) % n;
-                if (tolower((unsigned char)browser.entries[j].name[0]) == (int)k) { browser.sel = j; break; }
-            }
-        }
-    }
-    if (browser.sel < browser.top) browser.top = browser.sel;
-    if (browser.sel >= browser.top + ROWS) browser.top = browser.sel - ROWS + 1;
-}
-
-static void browserDraw() {
-    const int ROWS = 18, X = 10, W = 60;
-    const uint32_t BG = 0x202060, HI = 0xFFFF80;
-    drawText(X, 1, fit(" Insert disk in drive " + std::to_string(browser.drive + 1), W), HI);
-    drawText(X, 2, fit(" " + browser.dir, W), 0xC0C0FF);
-    drawText(X, 3, std::string(W, ' '));
-    for (int i = 0; i < ROWS; i++) {
-        int idx = browser.top + i;
-        std::string line;
-        if (idx < (int)browser.entries.size()) {
-            const Browser::Entry& e = browser.entries[idx];
-            line = e.isDir ? " [" + e.name + "]" : " " + e.name;
-        }
-        bool sel = idx == browser.sel;
-        drawText(X, 4 + i, fit(line, W), sel ? BG : 0xFFFFFF, sel ? 0xFFFFFF : BG);
-    }
-    drawText(X, 22, fit(" Enter: insert   Esc: cancel   Del: eject   Bksp: up", W), HI);
-}
-
 // ---------------------------------------------------------------------------
 // Video output
 
 static bool screenIndexed = false;
-static SDL_Rect dest;
+static SDL_Rect dest;                 // where the picture is on the screen
 
 #ifdef __DJGPP__
 // Pick a fullscreen mode: APPLE_VIDEO=WxHxBPP if set, otherwise the smallest
@@ -293,6 +175,7 @@ static void presentIndexed(SDL_Surface* screen) {
     };
     if (used == 0) { key[0] = 0; used = 1; }
     int ox = (screen->w - FBW / 2) / 2, oy = (screen->h - FBH / 2) / 2;
+    dest = {ox, oy, FBW / 2, FBH / 2};
     const uint32_t* fb = emu->video.framebuffer;
     uint8_t* row = (uint8_t*)screen->pixels + oy * screen->pitch + ox;
     for (int y = 0; y < FBH / 2; y++, row += screen->pitch) {
@@ -343,21 +226,27 @@ static void present() {
 
 static void renderFrame() {
     emu->video.render(emu->frameCount());
-    if (browser.open) browserDraw();
-    else if (wallClock() < osdUntil) drawText(0, 23, fit(" " + osdText, 80), 0xFFFF80, 0x202060);
+    gui->draw(emu->video.framebuffer, SDL_GetTicks());
 }
 
-static void saveScreenshot() {
+void Host::screenshot() {
     for (int i = 0; i < 10000; i++) {
         char name[32];
         SDL_snprintf(name, sizeof(name), "SNAP%04d.BMP", i);
         SDL_PathInfo info;
         if (SDL_GetPathInfo(name, &info)) continue;
-        emu->video.render(emu->frameCount());
+        ::emu->video.render(::emu->frameCount());
         if (SDL_SaveBMP(fbSurface, name)) message(std::string("Saved ") + name);
         else message(std::string("Screenshot failed: ") + SDL_GetError());
         return;
     }
+}
+
+// Window position -> GUI canvas (280x192) position
+static void toCanvas(float wx, float wy, int& cx, int& cy) {
+    if (dest.w <= 0 || dest.h <= 0) { cx = cy = 0; return; }
+    cx = (int)((wx - dest.x) * Gui::W / dest.w);
+    cy = (int)((wy - dest.y) * Gui::H / dest.h);
 }
 
 // ---------------------------------------------------------------------------
@@ -398,63 +287,48 @@ static int appleKeyFor(const SDL_KeyboardEvent& k) {
     return c;
 }
 
-static void toggleFullscreen() {
-    if (IS_DOS) return;
-    bool fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
-    SDL_SetWindowFullscreen(window, !fs);
-    needClear = true;
-}
-
-static void showHelp() {
-    message("F3/F4 disk 1/2  F5 monitor  F6 scanlines  F8 warp  F9 mute  F10 snap  F12 reset  Ctrl+Q quit", 6);
-}
-
 static void onKeyDown(const SDL_KeyboardEvent& k) {
     Emulator& e = *emu;
-    if (browser.open) {
-        browserKey(k.key);
+    bool ctrl = k.mod & SDL_KMOD_CTRL, shift = k.mod & SDL_KMOD_SHIFT, alt = k.mod & SDL_KMOD_ALT;
+    SDL_Keycode base = SDL_GetKeyFromScancode(k.scancode, SDL_KMOD_NONE, false);
+
+    if (ctrl && k.scancode == SDL_SCANCODE_Q) {
+        quitRequested = true;
         return;
     }
-    bool ctrl = k.mod & SDL_KMOD_CTRL, shift = k.mod & SDL_KMOD_SHIFT, alt = k.mod & SDL_KMOD_ALT;
-    switch (k.key) {
-    case SDLK_F1: showHelp(); return;
-    case SDLK_F3: browserOpen(0); return;
-    case SDLK_F4: browserOpen(1); return;
-    case SDLK_F5: {
+    if (gui->keyDown(k.scancode, (int)base, ctrl, shift, SDL_GetTicks())) return;
+
+    switch (k.scancode) {
+    case SDL_SCANCODE_F1: gui->showKeys(); return;
+    case SDL_SCANCODE_F3: gui->openDiskBrowser(0); return;
+    case SDL_SCANCODE_F4: gui->openDiskBrowser(1); return;
+    case SDL_SCANCODE_F5: {
         static const char* names[] = {"Color", "Green", "Amber", "White"};
         e.video.displayType = (AppleIIVideo::DisplayType)((e.video.displayType + 1) % 4);
         message(std::string(names[e.video.displayType]) + " monitor");
         return;
     }
-    case SDLK_F6: e.video.scanlines = !e.video.scanlines; return;
-    case SDLK_F8: e.warp = !e.warp; message(e.warp ? "Warp speed on" : "Warp speed off"); return;
-    case SDLK_F9: e.speaker.muted = !e.speaker.muted; message(e.speaker.muted ? "Sound off" : "Sound on"); return;
-    case SDLK_F10: saveScreenshot(); return;
-    case SDLK_F11: toggleFullscreen(); return;
-    case SDLK_F12:
+    case SDL_SCANCODE_F6: e.video.scanlines = !e.video.scanlines; return;
+    case SDL_SCANCODE_F8: e.warp = !e.warp; message(e.warp ? "Warp speed on" : "Warp speed off"); return;
+    case SDL_SCANCODE_F9: e.speaker.muted = !e.speaker.muted; message(e.speaker.muted ? "Sound off" : "Sound on"); return;
+    case SDL_SCANCODE_F11: if (host.canFullscreen()) host.toggleFullscreen(); return;
+    case SDL_SCANCODE_F12:
         if (ctrl || shift) { e.powerCycle(); message("Power cycle"); }
         else e.ctrlReset();
         return;
-    case SDLK_INSERT:
-        if (shift && SDL_HasClipboardText()) {
-            char* t = SDL_GetClipboardText();
-            e.typeText(t);
-            SDL_free(t);
-        }
+    case SDL_SCANCODE_INSERT:
+        if (shift) host.paste();
         return;
-    case SDLK_CAPSLOCK:
+    case SDL_SCANCODE_CAPSLOCK:
         e.capsLock = !e.capsLock;
         message(e.capsLock ? "Caps lock on" : "Caps lock off");
         return;
-    case SDLK_LALT: case SDLK_LGUI: e.appleKey[0] = true; return;
-    case SDLK_RALT: case SDLK_RGUI: e.appleKey[1] = true; return;
-    case SDLK_RETURN:
-        if (alt) { toggleFullscreen(); return; }
+    case SDL_SCANCODE_LALT: case SDL_SCANCODE_LGUI: e.appleKey[0] = true; return;
+    case SDL_SCANCODE_RALT: case SDL_SCANCODE_RGUI: e.appleKey[1] = true; return;
+    case SDL_SCANCODE_RETURN:
+        if (alt && host.canFullscreen()) { host.toggleFullscreen(); return; }
         break;
-    }
-    if (ctrl && k.key == SDLK_Q) {
-        quitRequested = true;
-        return;
+    default: break;
     }
     int c = appleKeyFor(k);
     if (c < 0) return;
@@ -465,9 +339,10 @@ static void onKeyDown(const SDL_KeyboardEvent& k) {
 
 static void onKeyUp(const SDL_KeyboardEvent& k) {
     Emulator& e = *emu;
-    switch (k.key) {
-    case SDLK_LALT: case SDLK_LGUI: e.appleKey[0] = false; return;
-    case SDLK_RALT: case SDLK_RGUI: e.appleKey[1] = false; return;
+    switch (k.scancode) {
+    case SDL_SCANCODE_LALT: case SDL_SCANCODE_LGUI: e.appleKey[0] = false; return;
+    case SDL_SCANCODE_RALT: case SDL_SCANCODE_RGUI: e.appleKey[1] = false; return;
+    default: break;
     }
     if (appleKeyFor(k) >= 0 && keysHeld > 0) keysHeld--;
     e.keyboard.setKeyHeld(keysHeld > 0);
@@ -529,9 +404,9 @@ static void usage(const char* prog) {
             "  -fullscreen    start full screen (desktop)\n"
             "  -type TEXT     type TEXT after boot (\\n = Return, \\p = pause 1 s)\n"
             "  -input FILE    type the contents of FILE\n"
-            "Keys: F1 help, F3/F4 insert disk, F5 monitor, F6 scanlines, F8 warp,\n"
-            "      F9 mute, F10 screenshot, F11 full screen, F12 reset,\n"
-            "      Ctrl+F12 power cycle, Alt = Open/Closed Apple, Ctrl+Q quit",
+            "Keys: F10 or right-click menus, F1 help, F3/F4 insert disk, F5 monitor,\n"
+            "      F6 scanlines, F8 warp, F9 mute, F11 full screen, F12 reset,\n"
+            "      Ctrl+F12 power cycle, Alt = Open/Closed Apple, Ctrl+Q exit",
             prog);
 }
 
@@ -602,7 +477,9 @@ int main(int argc, char* argv[]) {
     }
     fbSurface = SDL_CreateSurfaceFrom(FBW, FBH, SDL_PIXELFORMAT_XRGB8888, e.video.framebuffer, FBW * 4);
     if (!noSound) startAudio();
-    message("F1 for help", 3);
+    static Gui g(host);
+    gui = &g;
+    message("F10 or right-click: menus");
 
     // On DOS, drawing the screen is the expensive part: 30 frames a second.
     const double frameInterval = IS_DOS ? 1.0 / 30 : 1.0 / 60;
@@ -616,6 +493,22 @@ int main(int argc, char* argv[]) {
             case SDL_EVENT_QUIT: quitRequested = true; break;
             case SDL_EVENT_KEY_DOWN: onKeyDown(ev.key); break;
             case SDL_EVENT_KEY_UP: onKeyUp(ev.key); break;
+            case SDL_EVENT_MOUSE_MOTION: {
+                int cx, cy;
+                toCanvas(ev.motion.x, ev.motion.y, cx, cy);
+                gui->mouseMove(cx, cy, SDL_GetTicks());
+                break;
+            }
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP: {
+                int cx, cy;
+                toCanvas(ev.button.x, ev.button.y, cx, cy);
+                gui->mouseButton(cx, cy, ev.button.button, ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_GetTicks());
+                break;
+            }
+            case SDL_EVENT_MOUSE_WHEEL:
+                gui->mouseWheel(ev.wheel.y > 0 ? 1 : (ev.wheel.y < 0 ? -1 : 0), SDL_GetTicks());
+                break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 keysHeld = 0;
                 e.keyboard.setKeyHeld(false);
@@ -645,7 +538,7 @@ int main(int argc, char* argv[]) {
         double elapsed = now - last;
         last = now;
         updateJoystick();
-        if (!browser.open) e.advance(elapsed, IS_DOS ? 0.02 : 0.010);
+        if (!gui->active()) e.advance(elapsed, IS_DOS ? 0.02 : 0.010);
         pumpAudio();
 
         if (now - lastFrame >= frameInterval) {

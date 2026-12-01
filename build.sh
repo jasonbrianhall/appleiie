@@ -18,7 +18,7 @@ g++ -O2 -std=c++17 -o appleiie main.cpp joystick.cpp $SRCS \
 echo "Built ./appleiie"
 
 if pkg-config --exists sdl3 2>/dev/null; then
-  g++ -O2 -std=c++17 -o appleiie-sdl main_sdl.cpp $SRCS `pkg-config --cflags --libs sdl3`
+  g++ -O2 -std=c++17 -o appleiie-sdl main_sdl.cpp sdl_gui.cpp $SRCS `pkg-config --cflags --libs sdl3`
   echo "Built ./appleiie-sdl"
 else
   echo "SDL3 not found: skipping ./appleiie-sdl (see msdos/ for the DOS build)"
