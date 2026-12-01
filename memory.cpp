@@ -2,6 +2,7 @@
 #include "disk.h"
 #include "ppu.h"
 #include "speaker.h"
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -9,6 +10,12 @@
 AppleIIMemory::AppleIIMemory() {
     memset(rom, 0xFF, sizeof(rom));
     powerOn();
+}
+
+// True if a 16K image ($C000-$FFFF) looks like an Apple //e or //c ROM
+static bool looksLikeIIeRom(const uint8_t* r) {
+    uint16_t resetVec = r[0x3FFC] | (r[0x3FFD] << 8);
+    return r[0xFBB3 - 0xC000] == 0x06 && resetVec >= 0xC000;
 }
 
 bool AppleIIMemory::loadROM(const std::string& filename, std::string& error) {
@@ -20,30 +27,52 @@ bool AppleIIMemory::loadROM(const std::string& filename, std::string& error) {
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 
     memset(rom, 0xFF, sizeof(rom));
+    const uint8_t* image = nullptr;
+
     if (data.size() == 0x3000 || data.size() == 0x2000 || data.size() == 0x2800) {
         // Apple II / II+ ROM: occupies the top of the address space
         memcpy(rom + (0x4000 - data.size()), data.data(), data.size());
         model = AppleModel::APPLE_II_PLUS;
-    } else if (data.size() == 0x4000) {
-        memcpy(rom, data.data(), 0x4000);
-        // //e ID bytes: $FBB3 = $06; $FBC0 = $EA (unenhanced) or $E0 (enhanced)
-        uint8_t id1 = rom[0xFBB3 - 0xC000];
-        uint8_t id2 = rom[0xFBC0 - 0xC000];
-        if (id1 == 0x06 && id2 == 0xE0)
-            model = AppleModel::APPLE_IIE_ENHANCED;
-        else if (id1 == 0x06)
-            model = AppleModel::APPLE_IIE;
-        else
-            model = AppleModel::APPLE_IIE;  // unknown 16K ROM: treat as //e
-    } else if (data.size() == 0x5000) {
-        // Some dumps are 20K: $B000-$FFFF; use the top 16K
-        memcpy(rom, data.data() + 0x1000, 0x4000);
-        model = rom[0xFBC0 - 0xC000] == 0xE0 ? AppleModel::APPLE_IIE_ENHANCED : AppleModel::APPLE_IIE;
+        return true;
+    }
+
+    if (data.size() == 0x4000) {
+        image = data.data();
+    } else if (data.size() > 0x4000) {
+        // Larger dumps (20K, 32K, ...) usually hold the 16K //e ROM at the end
+        // (mapped to $C000-$FFFF), sometimes at the start. Look for the //e ID
+        // byte at $FBB3 and a sane reset vector in each 16K window.
+        size_t last = data.size() - 0x4000;
+        std::vector<size_t> candidates = {last, 0};
+        for (size_t off = 0x1000; off < last; off += 0x1000) candidates.push_back(off);
+        for (size_t off : candidates) {
+            if (looksLikeIIeRom(&data[off])) {
+                image = &data[off];
+                if (data.size() != 0x5000)
+                    printf("Using 16K //e ROM at offset $%zX of %zu-byte file\n", off, data.size());
+                break;
+            }
+        }
+        if (!image) {
+            error = "no Apple //e ROM found in " + std::to_string(data.size()) +
+                    "-byte file (expected a 12K II/II+ or 16K //e ROM)";
+            return false;
+        }
     } else {
         error = "unsupported ROM size " + std::to_string(data.size()) +
                 " bytes (expected 12288 for II/II+ or 16384 for //e)";
         return false;
     }
+
+    memcpy(rom, image, 0x4000);
+    // //e ID bytes: $FBB3 = $06; $FBC0 = $EA (unenhanced), $E0 (enhanced), $00 (//c)
+    uint8_t id1 = rom[0xFBB3 - 0xC000];
+    uint8_t id2 = rom[0xFBC0 - 0xC000];
+    if (id1 == 0x06 && id2 == 0x00) {
+        error = "this is an Apple //c ROM; only the ][+ and //e are supported";
+        return false;
+    }
+    model = (id1 == 0x06 && id2 == 0xE0) ? AppleModel::APPLE_IIE_ENHANCED : AppleModel::APPLE_IIE;
     return true;
 }
 
