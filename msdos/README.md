@@ -72,17 +72,20 @@ Building
 From this folder, with a DJGPP cross compiler on the PATH
 (`i586-pc-msdosdjgpp-g++`; prebuilt:
 https://github.com/andrewwutw/build-djgpp/releases) or Docker (uses the
-djfdyuruiry/djgpp image), plus GNU make and git:
+djfdyuruiry/djgpp image), plus GNU make:
 
-    make            # fetches SDL3 + CWSDPMI, builds appleiie.exe
+    make            # builds appleiie.exe (CWSDPMI embedded)
     make dist       # build/dist/APPLEIIE, ready to copy to a DOS machine
     make run        # play it in DOSBox (this folder as C:)
-    make clean      # (make distclean also removes the fetched sources)
+    make clean
 
-SDL3 (with its DOS port) and CWSDPMI come from the msdos/ folder of
-SDLPoPDOS (https://github.com/jasonbrianhall/SDLPoPDOS); the first `make`
-fetches it into deps/ with a sparse git clone. To use a copy you already
-have: `make SDLDOS=/path/to/SDLPoPDOS/msdos`.
+Everything needed is in this folder:
 
-The program is `../main_sdl.cpp` (the SDL3 frontend, which also builds on
-Linux/Windows/macOS) plus the emulator core in `..`.
+    SDL3/          SDL3 with its DOS port: the public headers and the sources
+                   the DJGPP build compiles (zlib licence, SDL3/LICENSE.txt)
+    sdl3-config/   SDL build configuration for DOS
+    cwsdpmi/       CWSDPMI DPMI host by Charles W. Sandmann (stub, docs and
+                   source; see cwsdpmi/bin/cwsdpmi.doc)
+
+The program is `../main_sdl.cpp` and `../sdl_gui.cpp` (the SDL3 frontend,
+which also builds on Linux/Windows/macOS) plus the emulator core in `..`.
