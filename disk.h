@@ -1,91 +1,83 @@
-// disk.h - Apple II Disk II Controller Emulation
+// disk.h - Apple II Disk II controller (slot 6) with two 5.25" drives
 #ifndef DISK_H
 #define DISK_H
 
 #include <cstdint>
-#include <cstring>
-#include <fstream>
+#include <string>
+#include <vector>
 
 class DiskII {
 public:
     static const int NUM_DRIVES = 2;
-    static const int DOS_NUM_SECTORS = 16;
-    static const int DOS_NUM_TRACKS = 35;
-    static const int MAX_PHYS_TRACK = (2 * DOS_NUM_TRACKS) - 1;
-    static const int DOS_TRACK_BYTES = 256 * DOS_NUM_SECTORS; // 4096
-    static const int RAW_TRACK_BYTES = 0x1A00; // 6656 for .NIB
-    
-    // Boot ROM address space (PR#6 loads from $C600-$C6FF)
-    static const uint16_t ROM_BASE = 0xC600;
-    static const uint16_t ROM_SIZE = 0x100;
-    
-    // GCR encoding table (64 valid values)
-    static const uint8_t GCR_ENCODING_TABLE[64];
-    
-    // DOS 3.3 logical sector ordering
-    static const int GCR_LOGICAL_DOS33_SECTOR[16];
-    static const int GCR_LOGICAL_PRODOS_SECTOR[16];
-    
-    // Boot ROM
-    static const uint8_t DISK_BOOT_ROM[256];
+    static const int SECTORS = 16;
+    static const int MAX_TRACKS = 40;
+    static const int SECTOR_TRACK_BYTES = 256 * SECTORS;  // 4096
+    static const int NIB_TRACK_BYTES = 0x1A00;            // 6656
+
+    enum ImageFormat { FORMAT_DOS = 0, FORMAT_PRODOS = 1, FORMAT_NIB = 2 };
+
+    struct Drive {
+        std::string path;
+        bool loaded = false;
+        bool writeProtected = true;
+        bool dirty = false;
+        ImageFormat format = FORMAT_DOS;
+        int numTracks = 0;
+        std::vector<uint8_t> image;    // original file contents (sector images)
+        std::vector<uint8_t> nibbles;  // numTracks * NIB_TRACK_BYTES
+        int halfTrack = 0;
+        int nibblePos = 0;
+    };
 
     DiskII();
     ~DiskII();
 
-    // Load a disk image
-    bool loadDisk(int drive, const std::string& filename);
-    
-    // I/O access
-    uint8_t ioRead(uint16_t address);
-    void ioWrite(uint16_t address, uint8_t value);
-    
-    // ROM access (for PR#6 - addresses $C600-$C6FF)
-    uint8_t readROM(uint16_t address) const;
-    
-    // Query disk state
-    bool isMotorOn() const { return motorOn; }
-    int getCurrentTrack() const { return currPhysTrack; }
-    
+    // Insert a disk image (.dsk/.do = DOS order, .po = ProDOS order, .nib = raw).
+    bool loadDisk(int drive, const std::string& filename, bool writeProtect = false);
+    // Write back any changes and remove the disk.
+    void eject(int drive);
+    // Write modified tracks back to the image file. Returns false on error.
+    bool flush(int drive);
+    void flushAll();
+
+    // Controller soft switches $C0E0-$C0EF (offset 0-15)
+    uint8_t io(uint8_t offset, bool isWrite, uint8_t value);
+
+    // Boot ROM at $C600-$C6FF
+    uint8_t readROM(uint8_t offset) const { return BOOT_ROM[offset]; }
+    // The card ROM is only exposed once a disk has been inserted, so that a
+    // machine started without disks goes straight to BASIC instead of
+    // spinning an empty drive forever.
+    bool romEnabled() const { return everLoaded; }
+
+    bool isMotorOn() const { return motorOn && (motorOffCycle == 0 || now() < motorOffCycle); }
+    const uint64_t* cycles = nullptr;  // CPU cycle counter (for motor spin-down)
+    void updateMotor();                // call periodically; stops a coasting motor
+    int currentDrive() const { return curDrive; }
+    int currentTrack(int drive) const { return drives[drive].halfTrack / 2; }
+    const Drive& drive(int d) const { return drives[d]; }
+
+    static const uint8_t BOOT_ROM[256];
+
 private:
-    // Disk storage
-    uint8_t* diskData[NUM_DRIVES];      // Raw nibble data
-    int diskTracks[NUM_DRIVES];         // Number of tracks per drive
-    bool writeProtected[NUM_DRIVES];
-    
-    // Drive state
-    int currentDrive;
-    int phases;                         // 4 phase magnets
-    bool motorOn;
-    int currPhysTrack;
-    int currNibble;
-    uint8_t latchData;
-    bool writeMode;
-    bool loadMode;
-    int driveSpin;                      // Anti-stuck counter
-    
-    // GCR encoding/decoding
-    uint8_t gcrBuffer[256];             // 6-bit data
-    uint8_t gcrBuffer2[86];             // 2-bit remainder
-    uint8_t gcrNibbles[RAW_TRACK_BYTES];
-    int gcrNibblesPos;
-    
-    // Helper functions
-    void setPhase(uint16_t address);
-    void setDrive(int newDrive);
-    void ioLatchC();
-    
-    // Conversion functions
-    void trackToNibbles(const uint8_t* track, uint8_t* nibbles, 
-                        int volumeNum, int trackNum, bool dos33);
-    void encode44(uint8_t value);
-    void encode62(const uint8_t* track, int offset);
-    void writeAddressField(int volumeNum, int trackNum, int sectorNum);
-    void writeDataField();
-    void writeSync(int length);
-    void writeNibbles(uint8_t value, int length);
-    
-    // Bit manipulation
-    const static int GCR_SWAP_BIT[4];
+    Drive drives[NUM_DRIVES];
+    int curDrive = 0;
+    int phases = 0;
+    bool motorOn = false;
+    bool q6 = false, q7 = false;
+    uint8_t latch = 0;
+    bool latchFull = false;
+    bool everLoaded = false;
+    uint32_t noise = 0x12345678;
+    uint64_t motorOffCycle = 0;  // when a requested motor-off takes effect
+    uint64_t now() const { return cycles ? *cycles : 0; }
+
+    void setPhase(int phase, bool on);
+    uint8_t readNibble();
+    void writeNibble(uint8_t value);
+
+    static void nibblizeTrack(const uint8_t* sectors, uint8_t* out, int track, ImageFormat fmt);
+    static bool denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, ImageFormat fmt);
 };
 
 #endif

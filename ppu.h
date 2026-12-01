@@ -1,149 +1,95 @@
+// ppu.h - Apple II video generator and keyboard
 #ifndef PPU_HPP
 #define PPU_HPP
 
-#include <cairo.h>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <gtk/gtk.h>
-#include <queue>
 
 extern std::ofstream debugLog;
 
+class AppleIIMemory;
+
 class AppleIIVideo {
 public:
-  // Display modes
-  enum VideoMode {
-    TEXT_MODE = 0,      // 40x24 text
-    LORES_MODE = 1,     // 40x48 low-res graphics (4-color blocks)
-    HIRES_MODE = 2      // 280x192 high-res graphics (monochrome)
-  };
+    // Output framebuffer: 560x384 (each Apple scanline drawn twice), 0x00RRGGBB
+    static const int FB_WIDTH = 560;
+    static const int FB_HEIGHT = 384;
+    uint32_t framebuffer[FB_WIDTH * FB_HEIGHT];
 
-  enum ScreenMode {
-    SPLITSCREEN = 0,
-    FULLSCREEN = 1
+    enum DisplayType { COLOR = 0, MONO_GREEN = 1, MONO_AMBER = 2, MONO_WHITE = 3 };
+    DisplayType displayType = COLOR;
+    bool scanlines = false;
 
-  };
+    // Soft switch state
+    bool text = true;      // $C050/$C051
+    bool mixed = false;    // $C052/$C053
+    bool page2 = false;    // $C054/$C055
+    bool hires = false;    // $C056/$C057
+    bool an[4] = {false, false, false, false};  // annunciators $C058-$C05F
+    bool col80 = false;    // //e $C00C/$C00D
+    bool altChar = false;  // //e $C00E/$C00F
+    bool dhires = false;   // //e: AN3 off ($C05E) enables double hi-res
 
+    explicit AppleIIVideo(AppleIIMemory* mem);
 
-  // Text mode constants
-  static const int TEXT_WIDTH = 40;
-  static const int TEXT_HEIGHT = 24;
+    void reset(bool isIIe);
+    void softSwitch(uint8_t lo, bool isIIe);
 
-  // Graphics mode constants
-  static const int LORES_WIDTH = 40;
-  static const int LORES_HEIGHT = 48;
-  static const int LORES_BLOCK_SIZE = 4;  // Each cell is 4x4 pixels in lo-res
-  
-  static const int HIRES_WIDTH = 280;
-  static const int HIRES_HEIGHT = 192;
-  
-  // Apple II memory layout for graphics
-  // Text/Lo-Res: $0400-$07FF (3 pages)
-  // Hi-Res Page 1: $2000-$3FFF
-  // Hi-Res Page 2: $4000-$5FFF
-  
-  static const uint16_t TEXT_START = 0x0400;
-  static const uint16_t TEXT_END = 0x0800;
-  static const uint16_t LORES_START = 0x0400;
-  static const uint16_t LORES_END = 0x0800;
-  static const uint16_t HIRES_PAGE1_START = 0x2000;
-  static const uint16_t HIRES_PAGE1_END = 0x4000;
-  static const uint16_t HIRES_PAGE2_START = 0x4000;
-  static const uint16_t HIRES_PAGE2_END = 0x6000;
-  
-  // Color palette for lo-res graphics
-  // Each 4-bit value selects a color from 16-color palette
-  enum LoResColor {
-    BLACK = 0x0,
-    MAGENTA = 0x1,
-    DARK_BLUE = 0x2,
-    PURPLE = 0x3,
-    DARK_GREEN = 0x4,
-    GRAY1 = 0x5,
-    MEDIUM_BLUE = 0x6,
-    LIGHT_BLUE = 0x7,
-    BROWN = 0x8,
-    ORANGE = 0x9,
-    GRAY2 = 0xA,
-    PINK = 0xB,
-    GREEN = 0xC,
-    YELLOW = 0xD,
-    AQUA = 0xE,
-    WHITE = 0xF
-  };
+    // Render the current screen into framebuffer. frameCount drives flashing text.
+    void render(uint64_t frameCount);
 
-  // Video state
-  VideoMode currentMode;
-  uint8_t textMemory[0x400];       // Text memory (40x24 = 960 bytes, fits in 0x400)
-  uint8_t loResMemory[0x400];      // Lo-res graphics shares same space as text
-  uint8_t hiResPage1[0x2000];      // Hi-res page 1 (8KB)
-  uint8_t hiResPage2[0x2000];      // Hi-res page 2 (8KB)
-  
-  bool displayPage2;               // True = show page 2, False = show page 1
-  bool hiResMode;                  // Mixed/hi-res mode flag
-  bool pageFlip;                   // Page 2 flag (soft switch $C05F)
-  bool fullScreen;                 // Split or Fullscreen
+    // For the ncurses frontend: character on the 40/80 column text screen
+    // (returns plain ASCII).
+    int textColumns() const;
+    char textCharAt(int row, int col) const;
+    bool textInverseAt(int row, int col) const;
 
-  
-  // Rendering
-  cairo_surface_t *surface;
-  cairo_t *cr;
-  uint16_t cursorPos;
+    bool inVBL(uint64_t cycle) const;
+    uint8_t floatingBus(uint64_t cycle) const;
 
-  AppleIIVideo();
+    // Helpers
+    static uint16_t textRowAddress(int row, bool page2);
+    static uint16_t hiresRowAddress(int line, bool page2);
 
-  // Mode control
-  void setTextMode();
-  void setLoResMode();
-  void setHiResMode();
-  void setMixedMode();
-  void setPage2(bool page2);
-  VideoMode getMode() const { return currentMode; }
-  
-  // Soft switch handlers (called from CPU memory access)
-  void handleGraphicsSoftSwitch(uint16_t address);
+    static const uint32_t PALETTE[16];
 
-  // Text mode functions (existing)
-  int getRowFromAddress(uint16_t address);
-  int getColumnFromAddress(uint16_t address);
-  uint16_t screenAddrToLinear(uint16_t screenAddr);
+private:
+    AppleIIMemory* mem;
+    bool isIIe = true;
 
-  // Hi-res mode functions
-  int getHiResRow(uint16_t address);
-  int getHiResCol(uint16_t address);
-  uint16_t hiResAddrToLinear(uint16_t address);
-  
-  // Memory access
-  void writeByte(uint16_t address, uint8_t value);
-  uint8_t readByte(uint16_t address);
-  
-  // Rendering
-  void initCairo(cairo_t *cairo_ctx);
-  void display();
-  void displayTextMode();
-  void displayLoResMode();
-  void displayHiResMode();
-  void clear();
-  void scrollUp();
-  
-  // Color utilities
-  void getRGBForLoResColor(LoResColor color, double &r, double &g, double &b);
-  void setFullScreen(bool screenmode);
+    bool displayPage2() const;
+    uint32_t monoColor() const;
+    uint32_t tint(uint32_t rgb) const;
+    void putPixel(int x, int line, uint32_t c);
+
+    void glyphFor(uint8_t code, bool flashOn, int& ascii, bool& inverse) const;
+    void renderTextLine(int line, bool flashOn);
+    void renderLoresLine(int line);
+    void renderDoubleLoresLine(int line);
+    void renderHiresLine(int line);
+    void renderDoubleHiresLine(int line);
 };
 
 class AppleIIKeyboard {
-private:
-  uint8_t lastKey;
-  bool keyWaiting;
-
 public:
-  AppleIIKeyboard();
+    AppleIIKeyboard() = default;
 
-  uint8_t readKeyboard();
-  void strobeKeyboard();
-  void injectKey(uint8_t key);
-  void checkForInput();
+    uint8_t data() const { return latch; }
+    // Read by the CPU via $C000; remembers that software is waiting for a key
+    uint8_t poll() { if (!(latch & 0x80)) waiting = true; return latch; }
+    bool waitingForKey() const { return waiting && !(latch & 0x80); }
+    bool strobe() const { return (latch & 0x80) != 0; }
+    void clearStrobe() { latch &= 0x7F; }
+    bool anyKeyDown() const { return keyHeld; }
+
+    void injectKey(uint8_t key);
+    void setKeyHeld(bool held) { keyHeld = held; }
+
+private:
+    uint8_t latch = 0;
+    bool keyHeld = false;
+    bool waiting = false;
 };
 
 #endif
