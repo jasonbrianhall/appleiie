@@ -154,10 +154,15 @@ public:
     void advance(double seconds, double maxWallSeconds) {
         updateGamePort();
         if (fullSpeed()) {
+            // Run frames until the time slice is used up, but never more than
+            // a fixed number per call, so the frontend always gets back to
+            // drawing and input even if the host clock stalls (as it can
+            // under a hypervisor).
             double start = wallClock();
+            int frames = 0;
             do {
                 run(CYCLES_PER_FRAME);
-            } while (fullSpeed() && wallClock() - start < maxWallSeconds);
+            } while (fullSpeed() && ++frames < 100 && wallClock() - start < maxWallSeconds);
             speaker.update(cpu.totalCycles, CPU_HZ, true);
         } else {
             seconds = std::min(seconds, 0.1);
