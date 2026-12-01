@@ -1,0 +1,74 @@
+Apple IIe Emulator for MS-DOS
+=============================
+
+The emulator built as a 32-bit protected-mode (DPMI) DOS program with
+SDL3's DOS port: VESA/VGA video, Sound Blaster, keyboard and gameport
+joystick. It is the same emulator as on Linux: Apple ][+, //e and enhanced
+//e, Disk II with .dsk/.do/.po/.nib and .woz (copy-protected) disks.
+
+
+Running it
+----------
+
+Put APPLEIIE.EXE, a ROM and your disk images in one folder:
+
+    C:\APPLE> APPLEIIE.EXE                     boots APPLE2E.ROM, no disk
+    C:\APPLE> APPLEIIE.EXE PRINCEA.WOZ         ... with a disk in drive 1
+    C:\APPLE> APPLEIIE.EXE APPLE2P.ROM DOS33.DSK GAMES.DSK
+    C:\APPLE> APPLEIIE.EXE -mono DOS33.DSK     green monitor
+    C:\APPLE> APPLEIIE.EXE /?                  all options
+
+Without a ROM on the command line it looks for APPLE2E.ROM, APPLE2P.ROM
+or APPLE2.ROM in the current folder. The DPMI host (CWSDPMI) is built in.
+
+Requirements: 8 MB RAM, VGA, and a fast CPU. It has been tested in DOSBox
+(`cycles=max`), not yet on real hardware; expect to need roughly a Pentium II
+for full speed. A VESA BIOS gives a 640x480 hicolor mode (picture shown 1:1);
+without one it uses VGA mode 13h with the picture halved. Optional: Sound Blaster with BLASTER set
+(e.g. `SET BLASTER=A220 I7 D1 H5 T6`), gameport joystick.
+
+To pick the video mode, set APPLE_VIDEO=WIDTHxHEIGHTxBITS:
+
+    SET APPLE_VIDEO=320x200x8       VGA mode 13h (fastest)
+    SET APPLE_VIDEO=640x480x16      VESA 640x480, 65536 colours
+
+
+Keys
+----
+
+    F1          help line
+    F3 / F4     insert disk in drive 1 / 2 (file browser; Del ejects)
+    F5          colour / green / amber / white monitor
+    F6          scanlines
+    F8          warp speed
+    F9          sound on/off
+    F10         screenshot (SNAP0000.BMP, ...)
+    F12         reset (Ctrl-Reset);  Ctrl+F12 power cycle
+    Alt         Left = Open Apple, Right = Closed Apple
+    Caps Lock   Apple caps lock (on at start)
+    Ctrl+Q      quit
+
+The emulator runs at full speed while a drive motor is on, so disks load
+quickly.
+
+
+Building
+--------
+
+From this folder, with a DJGPP cross compiler on the PATH
+(`i586-pc-msdosdjgpp-g++`; prebuilt:
+https://github.com/andrewwutw/build-djgpp/releases) or Docker (uses the
+djfdyuruiry/djgpp image), plus GNU make and git:
+
+    make            # fetches SDL3 + CWSDPMI, builds appleiie.exe
+    make dist       # build/dist/APPLEIIE, ready to copy to a DOS machine
+    make run        # play it in DOSBox (this folder as C:)
+    make clean      # (make distclean also removes the fetched sources)
+
+SDL3 (with its DOS port) and CWSDPMI come from the msdos/ folder of
+SDLPoPDOS (https://github.com/jasonbrianhall/SDLPoPDOS); the first `make`
+fetches it into deps/ with a sparse git clone. To use a copy you already
+have: `make SDLDOS=/path/to/SDLPoPDOS/msdos`.
+
+The program is `../main_sdl.cpp` (the SDL3 frontend, which also builds on
+Linux/Windows/macOS) plus the emulator core in `..`.

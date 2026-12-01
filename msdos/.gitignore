@@ -1,0 +1,5 @@
+build/
+deps/
+appleiie.exe
+*.ROM
+*.rom
