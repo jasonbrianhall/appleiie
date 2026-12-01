@@ -87,5 +87,20 @@ Everything needed is in this folder:
     cwsdpmi/       CWSDPMI DPMI host by Charles W. Sandmann (stub, docs and
                    source; see cwsdpmi/bin/cwsdpmi.doc)
 
+Changes to SDL3
+---------------
+
+SDL3/ is SDL's source with its DOS port, as used by SDLPoP-DOS (changes
+marked "SDLPoP-DOS"), plus one change of ours, marked "appleiie-DOS":
+
+  * src/timer/dos/SDL_systimer.c -- the clock is the CPU's time-stamp
+    counter (Pentium and later), calibrated once against the BIOS tick with
+    INT 1Ah, instead of uclock(); SDL_Delay() idles with the DPMI yield call.
+    uclock() depends on the BIOS tick at 0040:006C, which only advances when
+    IRQ0 reaches the real-mode handler. Under a hypervisor such as vmdos on
+    real hardware that can stall while a protected-mode program runs, which
+    froze SDL_GetTicks()/SDL_Delay() and left a blank screen. A 486 (no TSC)
+    still uses uclock(). Help > About shows which clock is in use.
+
 The program is `../main_sdl.cpp` and `../sdl_gui.cpp` (the SDL3 frontend,
 which also builds on Linux/Windows/macOS) plus the emulator core in `..`.
