@@ -66,7 +66,17 @@ public:
         SDL_Surface* s = SDL_GetWindowSurface(window);
         if (!s) return "";
         return std::to_string(s->w) + "x" + std::to_string(s->h) + ", " +
-               std::to_string(SDL_BITSPERPIXEL(s->format)) + "-bit";
+               std::to_string(SDL_BITSPERPIXEL(s->format)) + "-bit\nClock: " + clockName();
+    }
+    static std::string clockName() {
+        Uint64 hz = SDL_GetPerformanceFrequency();
+        if (IS_DOS && hz == 1193180) return "PIT (uclock)";
+        if (IS_DOS) {
+            char buf[48];
+            SDL_snprintf(buf, sizeof(buf), "CPU TSC, %.0f MHz", hz / 1e6);
+            return buf;
+        }
+        return "SDL";
     }
 };
 static Host host;
@@ -483,7 +493,9 @@ int main(int argc, char* argv[]) {
 
     // On DOS, drawing the screen is the expensive part: 30 frames a second.
     const double frameInterval = IS_DOS ? 1.0 / 30 : 1.0 / 60;
-    double last = wallClock(), lastFrame = 0;
+    if (IS_DOS) SDL_Log("Clock: %s", Host::clockName().c_str());
+    double last = wallClock(), lastFrame = -1;
+    int passesSinceFrame = 0;
     std::string lastTitle;
 
     while (!quitRequested) {
@@ -541,8 +553,10 @@ int main(int argc, char* argv[]) {
         if (!gui->active()) e.advance(elapsed, IS_DOS ? 0.02 : 0.010);
         pumpAudio();
 
-        if (now - lastFrame >= frameInterval) {
+        // Draw on time, or after enough passes even if the clock looks stuck
+        if (now - lastFrame >= frameInterval || ++passesSinceFrame >= 200) {
             lastFrame = now;
+            passesSinceFrame = 0;
             renderFrame();
             present();
             if (!IS_DOS) {
