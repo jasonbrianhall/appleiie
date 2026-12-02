@@ -312,6 +312,9 @@ dist: msdos_embedded
 	rm -rf $(BUILD)/dist && mkdir -p $(BUILD)/dist/APPLEIIE
 	cp $(DOS_TARGET) $(BUILD)/dist/APPLEIIE/APPLEIIE.EXE
 	sed 's/$$/\r/' README.md > $(BUILD)/dist/APPLEIIE/README.TXT
+	sed 's/$$/\r/' ../LICENSE.md > $(BUILD)/dist/APPLEIIE/LICENSE.TXT
+	cp $(CWSDPMI)/bin/cwsdpmi.doc $(BUILD)/dist/APPLEIIE/CWSDPMI.DOC
+	sed 's/$$/\r/' $(SDL)/LICENSE.txt > $(BUILD)/dist/APPLEIIE/SDL.TXT
 	@echo "Created $(BUILD)/dist/APPLEIIE (add APPLE2E.ROM and disk images)"
 
 # DOSBox with this folder as C:.

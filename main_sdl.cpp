@@ -409,7 +409,8 @@ static void startAudio() {
 
 static void usage(const char* prog) {
     SDL_Log("Usage: %s [options] [rom.bin] [disk1] [disk2]\n"
-            "  ROM defaults to APPLE2E.ROM (or APPLE2P.ROM / APPLE2.ROM) in this folder.\n"
+            "  ROM defaults to APPLE2E.ROM (or APPLE2P.ROM / APPLE2.ROM) in this folder,\n"
+            "  the program's folder, or the per-user folder (%%APPDATA%%\\appleiie on Windows).\n"
             "  Disks: .dsk .do .po .nib .woz\n"
             "Options:\n"
             "  -wp            insert disks write-protected\n"
@@ -428,6 +429,29 @@ static void usage(const char* prog) {
 static bool fileExists(const std::string& p) {
     SDL_PathInfo info;
     return SDL_GetPathInfo(p.c_str(), &info) && info.type == SDL_PATHTYPE_FILE;
+}
+
+// Where to look for a ROM when none is given: the current folder, the
+// program's folder, and (desktop) the per-user folder, e.g. %APPDATA%\appleiie
+static std::vector<std::string> romFolders() {
+    std::vector<std::string> dirs = {""};
+    const char* base = SDL_GetBasePath();
+    if (base && *base) dirs.push_back(base);
+    if (!IS_DOS) {
+        char* pref = SDL_GetPrefPath("", "appleiie");
+        if (pref) {
+            dirs.push_back(pref);
+            SDL_free(pref);
+        }
+    }
+    return dirs;
+}
+
+static std::string findRom() {
+    for (const std::string& d : romFolders())
+        for (const char* r : {"apple2e.rom", "APPLE2E.ROM", "apple2p.rom", "APPLE2P.ROM", "apple2.rom", "APPLE2.ROM"})
+            if (fileExists(d + r)) return d + r;
+    return "";
 }
 
 int main(int argc, char* argv[]) {
@@ -454,13 +478,15 @@ int main(int argc, char* argv[]) {
         else if (rom.empty() && !isDiskImage(a)) rom = a;
         else disks.push_back(a);
     }
-    if (rom.empty()) {
-        for (const char* r : {"apple2e.rom", "APPLE2E.ROM", "apple2p.rom", "APPLE2P.ROM", "apple2.rom", "APPLE2.ROM"})
-            if (fileExists(r)) { rom = r; break; }
-    }
+    if (rom.empty()) rom = findRom();
     if (rom.empty()) {
         usage(argv[0]);
-        SDL_Log("No ROM found: put APPLE2E.ROM next to the program or name it on the command line.");
+        std::string msg = "No Apple II ROM was found.\n\nPut a 16K Apple //e ROM named APPLE2E.ROM "
+                          "(or a 12K ][+ ROM named APPLE2P.ROM) in one of these folders:\n\n";
+        for (const std::string& d : romFolders()) msg += "  " + (d.empty() ? std::string("the current folder") : d) + "\n";
+        msg += "\nor give it on the command line: appleiie rom.bin [disk1] [disk2]";
+        SDL_Log("%s", msg.c_str());
+        if (!IS_DOS) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Apple IIe Emulator", msg.c_str(), nullptr);
         return 1;
     }
 

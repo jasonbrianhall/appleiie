@@ -1,0 +1,7 @@
+{
+  "name": "appleiie",
+  "version-string": "1.0.0",
+  "dependencies": [
+    "sdl3"
+  ]
+}

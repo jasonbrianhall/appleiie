@@ -4,7 +4,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#ifdef _WIN32
+#include <io.h>
+#define access _access
+#define W_OK 2
+#else
 #include <unistd.h>
+#endif
 
 // Disk II 16-sector boot ROM (P5, 341-0027), mapped at $C600-$C6FF
 const uint8_t DiskII::BOOT_ROM[256] = {
