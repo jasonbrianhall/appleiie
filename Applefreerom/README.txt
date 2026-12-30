@@ -1,12 +1,18 @@
 Test ROM for appleiie (not Apple's code; written for testing)
 
-A 16K //e-style ROM ($C000-$FFFF) that does nothing but boot the disk in
-slot 6, drive 1. Every other address is RTS, so there is no BASIC, no
-monitor and no Ctrl-Reset menu. Programs that call ROM routines get an
-RTS back (WAIT at $FCA8 returns A=0, which the Disk II boot ROM needs).
+A 16K //e-style ROM ($C000-$FFFF) with a small monitor of its own: the
+usual routines at their usual addresses (text output with windows and
+scrolling, keyboard input, line input, lo-res graphics, paddles, WAIT,
+reset and interrupts). That is enough for DOS 3.3 to boot, so disks that
+BRUN a program (Lode Runner, for example) work, and so do disks with their
+own boot code (Prince of Persia).
 
-  TESTENH.ROM   enhanced //e ID bytes (65C02)
-  TESTIIE.ROM   unenhanced //e ID bytes (NMOS 6502)
+There is no BASIC. You get a "]" prompt that takes DOS commands (CATALOG,
+BRUN, PR#6 and so on); anything else says "?NO BASIC IN THIS TEST ROM".
+Disks that start a BASIC program need a real Apple //e ROM.
 
-Load it like any ROM:  ./appleiie TESTENH.ROM "Prince of Persia side A.woz"
-Make them again:       python3 mkrom.py TESTENH.ROM enh ; python3 mkrom.py TESTIIE.ROM iie
+  TESTENH.bin   enhanced //e ID bytes (65C02)
+  TESTIIE.bin   unenhanced //e ID bytes (NMOS 6502)
+
+Load it like any ROM:  ./appleiie Applefreerom/TESTENH.bin "Lode Runner.do"
+Make them again:       Applefreerom/build.sh   (needs cc65: ca65 and ld65)
