@@ -653,7 +653,7 @@ private:
 // ---------------------------------------------------------------- menus
 
 enum MenuId {
-    M_DISK1 = 1, M_DISK2, M_EJECT1, M_EJECT2, M_SAVESTATE, M_LOADSTATE, M_SHOT, M_PASTE, M_EXIT,
+    M_DISK1 = 1, M_DISK2, M_NEXT1, M_NEXT2, M_SWAP, M_EJECT1, M_EJECT2, M_SAVESTATE, M_LOADSTATE, M_SHOT, M_PASTE, M_EXIT,
     M_REWIND, M_BACK5, M_REWINDON,
     M_JOY_AUTO, M_JOY_PAD, M_JOY_KEYPAD, M_JOY_MOUSE, M_JOY_NONE,
     M_RESET, M_POWER, M_WARP, M_FASTDISK, M_CAPS, M_SOUND,
@@ -667,6 +667,8 @@ struct Menu { std::string title; std::vector<MenuItem> items; };
 static std::vector<Menu> buildMenus(GuiHost& host) {
     std::vector<Menu> m;
     Menu file{"File", {{"Insert Disk 1...", "F3", M_DISK1}, {"Insert Disk 2...", "F4", M_DISK2},
+                       {"Next Side in Drive 1", "Sh+F3", M_NEXT1}, {"Next Side in Drive 2", "Sh+F4", M_NEXT2},
+                       {"Swap Drives 1 and 2", "Ctrl+F3", M_SWAP},
                        {"Eject Disk 1", "", M_EJECT1}, {"Eject Disk 2", "", M_EJECT2},
                        {"", "", 0}, {"Save State...", "F2", M_SAVESTATE}, {"Load State...", "Sh+F2", M_LOADSTATE},
                        {"", "", 0}, {"Save Screenshot", "", M_SHOT}}};
@@ -725,7 +727,9 @@ static bool itemChecked(GuiHost& host, int id) {
 
 static bool itemEnabled(GuiHost& host, int id) {
     switch (id) {
-    case M_EJECT1: return host.emu().disk.drive(0).loaded;
+    case M_EJECT1: case M_NEXT1: return host.emu().disk.drive(0).loaded;
+    case M_NEXT2: return host.emu().disk.drive(1).loaded;
+    case M_SWAP: return host.emu().disk.drive(0).loaded || host.emu().disk.drive(1).loaded;
     case M_EJECT2: return host.emu().disk.drive(1).loaded;
     case M_REWIND: case M_BACK5: return host.emu().rewind.count() > 0;
     }
@@ -741,6 +745,8 @@ static int menuTitleX(const std::vector<Menu>& m, int menu) {
 static const char* KEYS_TEXT =
     "F10 or right-click   Menus\n"
     "F3 / F4              Insert disk 1 / 2\n"
+    "Shift+F3 / Shift+F4  Next side in drive 1 / 2\n"
+    "Ctrl+F3              Swap drives 1 and 2\n"
     "F2 / Shift+F2        Save / load state\n"
     "F5 / F6              Monitor / scanlines\n"
     "F7 / Shift+F7        Rewind / back 5 seconds\n"
@@ -796,6 +802,41 @@ void Gui::backSeconds(int seconds) {
     close();
     if (i >= 0 && e.rewind.rewindTo(e, (size_t)i, err)) toast(backText(a), SDL_GetTicks());
     else toast("Rewind: " + err, SDL_GetTicks());
+}
+
+static SDL_EnumerationResult SDLCALL listNames(void* ud, const char*, const char* fname) {
+    ((std::vector<std::string>*)ud)->push_back(fname);
+    return SDL_ENUM_CONTINUE;
+}
+
+static std::string fileName(const std::string& path) { return path.substr(path.find_last_of("/\\:") + 1); }
+
+void Gui::nextDisk(int drive) {
+    Emulator& e = host.emu();
+    std::string d = "Drive " + std::to_string(drive + 1);
+    if (!e.disk.drive(drive).loaded) {
+        toast(d + " is empty", SDL_GetTicks());
+        return;
+    }
+    std::vector<std::string> names;
+    SDL_EnumerateDirectory(e.diskFolder(drive).c_str(), listNames, &names);
+    std::string next = e.nextDiskPath(drive, names);
+    if (next.empty()) {
+        showMessage("Next Side", "No other side or disk of\n" + fileName(e.disk.drive(drive).path) +
+                                     "\nwas found in its folder. Its name needs to end\n"
+                                     "in a side or disk number or letter, like\n"
+                                     "\"Game side A\" or \"Game (Disk 2 of 4)\".");
+        return;
+    }
+    if (e.insertDisk(drive, next)) toast(d + ": " + fileName(next), SDL_GetTicks());
+    else showMessage("Next Side", "Couldn't load\n" + next);
+}
+
+void Gui::swapDrives() {
+    Emulator& e = host.emu();
+    e.disk.swapDrives();
+    auto name = [&](int d) { return e.disk.drive(d).loaded ? fileName(e.disk.drive(d).path) : std::string("empty"); };
+    toast("1: " + name(0) + "  2: " + name(1), SDL_GetTicks());
 }
 
 void Gui::openStates(bool save) {
@@ -901,6 +942,9 @@ void Gui::runItem(int menu, int item) {
         e.rewind.enabled = !e.rewind.enabled;
         if (!e.rewind.enabled) e.rewind.clear();
         break;
+    case M_NEXT1: close(); nextDisk(0); return;
+    case M_NEXT2: close(); nextDisk(1); return;
+    case M_SWAP: close(); swapDrives(); return;
     case M_EJECT1: e.disk.eject(0); toast("Drive 1 ejected", now); break;
     case M_EJECT2: e.disk.eject(1); toast("Drive 2 ejected", now); break;
     case M_SHOT: close(); host.screenshot(); return;

@@ -346,8 +346,15 @@ static void onKeyDown(const SDL_KeyboardEvent& k) {
         if (shift) gui->backSeconds(5);
         else gui->openRewind();
         return;
-    case SDL_SCANCODE_F3: gui->openDiskBrowser(0); return;
-    case SDL_SCANCODE_F4: gui->openDiskBrowser(1); return;
+    case SDL_SCANCODE_F3:
+        if (ctrl) gui->swapDrives();
+        else if (shift) gui->nextDisk(0);
+        else gui->openDiskBrowser(0);
+        return;
+    case SDL_SCANCODE_F4:
+        if (shift) gui->nextDisk(1);
+        else gui->openDiskBrowser(1);
+        return;
     case SDL_SCANCODE_F5: {
         static const char* names[] = {"Color", "Green", "Amber", "White"};
         e.video.displayType = (AppleIIVideo::DisplayType)((e.video.displayType + 1) % 4);
@@ -444,7 +451,7 @@ static void startAudio() {
 // ---------------------------------------------------------------------------
 
 static void usage(const char* prog) {
-    SDL_Log("Usage: %s [options] [rom.bin] [disk1] [disk2]\n"
+    SDL_Log("Usage: %s [options] [rom.bin] [disk1] [disk2] [more disks...]\n"
             "  ROM defaults to APPLE2E.ROM (or APPLE2P.ROM / APPLE2.ROM) in this folder,\n"
             "  the program's folder, or the per-user folder (%%APPDATA%%\\appleiie on Windows).\n"
             "  Disks: .dsk .do .po .nib .woz\n"
@@ -460,7 +467,8 @@ static void usage(const char* prog) {
             "  -joystick M    auto (gamepad, else the numeric keypad), gamepad,\n"
             "                 keypad, mouse or none\n"
             "Keys: F10 or right-click menus, F1 help, F2/Shift+F2 save/load state,\n"
-            "      F3/F4 insert disk, F5 monitor, F6 scanlines, F7 rewind (Shift: back 5 s),\n"
+            "      F3/F4 insert disk (Shift: next side, Ctrl+F3: swap drives), F5 monitor,\n"
+            "      F6 scanlines, F7 rewind (Shift: back 5 s),\n"
             "      F8 warp, F9 mute, F11 full screen, F12 reset,\n"
             "      Ctrl+F12 power cycle, Alt = Open/Closed Apple, Ctrl+Q exit",
             prog);
@@ -536,6 +544,7 @@ int main(int argc, char* argv[]) {
     emu = &e;
     e.wallClock = wallClock;
     if (!e.loadROM(rom)) return 1;
+    e.diskSet = disks;   // more than two: Shift+F3 goes through them
     for (size_t d = 0; d < disks.size() && d < 2; d++)
         if (!e.insertDisk((int)d, disks[d], writeProtect))
             SDL_Log("Could not load disk %d: %s", (int)d + 1, disks[d].c_str());

@@ -54,6 +54,9 @@ paused while a menu or dialog is open. Shortcuts:
     F1          keys
     F2          save state (four slots); Shift+F2 load state
     F3 / F4     insert disk in drive 1 / 2 (Del in the list ejects)
+    Shift+F3/F4 next side or disk of the game in drive 1 / 2 (found by
+                name next to it: GAME-A.DSK, GAME-B.DSK or GAME_1, GAME_2)
+    Ctrl+F3     swap the disks in drives 1 and 2
     F5          colour / green / amber / white monitor
     F6          scanlines
     F7          rewind: pick a point to go back to; Shift+F7 back 5 s

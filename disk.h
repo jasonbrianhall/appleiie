@@ -60,6 +60,14 @@ public:
     bool loadDisk(int drive, const std::string& filename, bool writeProtect = false);
     // Write back any changes and remove the disk.
     void eject(int drive);
+    // Swap the disks in drives 1 and 2 (the heads stay where they are)
+    void swapDrives();
+    // The next side or disk of the same game, found among the file names in
+    // its folder: names that differ only in a side or disk number or letter
+    // at the end ("Prince of Persia side A" -> "... side B", "Ultima IV
+    // (Disk 2 of 4)" -> "(Disk 3 of 4)"; after the last one, the first).
+    // Returns the file name, or "" if there is no other.
+    static std::string nextSide(const std::string& fileName, const std::vector<std::string>& folderNames);
     // Write modified tracks back to the image file. Returns false on error.
     bool flush(int drive);
     void flushAll();

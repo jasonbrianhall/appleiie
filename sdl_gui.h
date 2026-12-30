@@ -50,6 +50,8 @@ public:
     void openRewind();             // F7: pick a point to go back to
     void backSeconds(int seconds); // Shift+F7
     void openStates(bool save);    // F2 / Shift+F2: the four slots
+    void nextDisk(int drive);      // Shift+F3 / F4: the next side of the game
+    void swapDrives();             // Ctrl+F3
 
     // Short notice at the bottom of the screen
     void toast(const std::string& text, uint32_t nowMs);

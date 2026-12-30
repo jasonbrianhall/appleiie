@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <regex>
 #ifdef _WIN32
 #include <io.h>
 #define access _access
@@ -303,6 +304,60 @@ bool DiskII::flush(int d) {
 
 void DiskII::flushAll() {
     for (int d = 0; d < NUM_DRIVES; d++) flush(d);
+}
+
+void DiskII::swapDrives() {
+    flushAll();
+    int ht0 = drives[0].halfTrack, ht1 = drives[1].halfTrack;
+    std::swap(drives[0], drives[1]);
+    for (int d = 0; d < NUM_DRIVES; d++) {
+        drives[d].halfTrack = d == 0 ? ht0 : ht1;   // the head belongs to the drive
+        drives[d].lastTrackIndex = -1;
+        drives[d].gen = ++genCounter;
+    }
+    wozLastCycle = now();
+}
+
+// Splits "Prince of Persia side A.woz" into the game ("prince of persia"),
+// the side or disk ("a") and the extension ("woz"). False if the name has
+// no side or disk at the end.
+static bool sideOf(const std::string& fileName, std::string& game, std::string& side, std::string& ext) {
+    size_t dot = fileName.find_last_of('.');
+    if (dot == std::string::npos || dot == 0) return false;
+    ext = fileName.substr(dot + 1);
+    std::string base = fileName.substr(0, dot);
+    for (char& c : ext) c = (char)tolower((unsigned char)c);
+    for (char& c : base) c = (char)tolower((unsigned char)c);
+    // ... [separator or "side"/"disk"] [number or letter] [" of N"] [closing bracket]
+    static const std::regex re(
+        "^(.*?)(?:[ _\\-\\(\\[]+(?:side|disk|disc)?[ _\\-]*|(?:side|disk|disc)[ _\\-]*)"
+        "([0-9]+|[a-z])(?: *of *[0-9]+)?[ \\)\\]]*$");
+    std::smatch m;
+    if (!std::regex_match(base, m, re)) return false;
+    game = m[1].str();
+    while (!game.empty() && (game.back() == ' ' || game.back() == '-' || game.back() == '_')) game.pop_back();
+    side = m[2].str();
+    return !game.empty();
+}
+
+std::string DiskII::nextSide(const std::string& fileName, const std::vector<std::string>& folderNames) {
+    std::string game, side, ext;
+    if (!sideOf(fileName, game, side, ext)) return "";
+    auto order = [](const std::string& s) {   // numbers by value, letters A-Z
+        return isdigit((unsigned char)s[0]) ? atol(s.c_str()) : 100000L + s[0];
+    };
+    long mine = order(side);
+    std::string first, next;
+    long firstKey = 0, nextKey = 0;
+    for (const std::string& n : folderNames) {
+        std::string g, s, e;
+        if (!sideOf(n, g, s, e) || g != game || e != ext) continue;
+        long k = order(s);
+        if (k == mine) continue;
+        if (first.empty() || k < firstKey) { first = n; firstKey = k; }
+        if (k > mine && (next.empty() || k < nextKey)) { next = n; nextKey = k; }
+    }
+    return next.empty() ? first : next;
 }
 
 void DiskII::eject(int d) {

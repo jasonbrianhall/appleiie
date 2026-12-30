@@ -118,6 +118,8 @@ so it isn't lost during boot or disk access.
 |---|---|
 | F2 / Shift+F2 | Save state / load state (four slots) |
 | F3 / F4 | Insert disk in drive 1 / 2 |
+| Shift+F3 / Shift+F4 | Next side or disk of the game in drive 1 / 2 |
+| Ctrl+F3 | Swap the disks in drives 1 and 2 |
 | F5 | Cycle color / green / amber / white monitor |
 | F6 | Toggle scanlines |
 | F7 / Shift+F7 | Rewind (pick a point to go back to) / back 5 seconds |
@@ -146,6 +148,14 @@ game port reads as empty, so games that look for a joystick don't find
 one), the gamepad, the numeric keypad, the mouse (the pointer's place over
 the picture is the stick, the buttons are the buttons; F10 opens the menus)
 or none.
+
+To flip a disk or change to the next one, press Shift+F3 (drive 1) or
+Shift+F4 (drive 2). The other sides are found next to the disk, by name:
+files whose names differ only in a side or disk number or letter at the
+end, like `Prince of Persia side A.woz` / `side B.woz` or
+`Ultima IV (Disk 1 of 4).dsk` ... `(Disk 4 of 4)`; after the last comes
+the first again. Disks given on the command line after the first two are
+gone through the same way when their names don't follow that pattern.
 
 By default, the emulator runs at full speed while a drive motor is on. You
 can turn this off under Machine → Fast Disk Access.

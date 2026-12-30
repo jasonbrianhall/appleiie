@@ -152,6 +152,43 @@ static void insert_disk_dialog(int drive) {
     g_lastTick = std::chrono::steady_clock::now();
 }
 
+static std::string file_name(const std::string& path) { return path.substr(path.find_last_of('/') + 1); }
+
+// Shift+F3 / Shift+F4: the next side or disk of the game in the drive
+static void next_disk(int drive) {
+    Emulator& e = *g_emu;
+    std::string d = "Drive " + std::to_string(drive + 1);
+    if (!e.disk.drive(drive).loaded) {
+        notice(d + " is empty");
+        return;
+    }
+    std::vector<std::string> names;
+    if (GDir* dir = g_dir_open(e.diskFolder(drive).c_str(), 0, nullptr)) {
+        while (const char* n = g_dir_read_name(dir)) names.push_back(n);
+        g_dir_close(dir);
+    }
+    std::string next = e.nextDiskPath(drive, names);
+    if (next.empty()) {
+        g_paused = true;
+        show_error("No other side found",
+                   "No other side or disk of " + file_name(e.disk.drive(drive).path) +
+                       " was found in its folder. Its name needs to end in a side or disk number or letter, "
+                       "like \"Game side A\" or \"Game (Disk 2 of 4)\".");
+        end_dialog();
+        return;
+    }
+    if (e.insertDisk(drive, next)) notice(d + ": " + file_name(next));
+    else notice("Couldn't load " + next);
+}
+
+// Ctrl+F3
+static void swap_drives() {
+    Emulator& e = *g_emu;
+    e.disk.swapDrives();
+    auto name = [&](int d) { return e.disk.drive(d).loaded ? file_name(e.disk.drive(d).path) : std::string("empty"); };
+    notice("Drive 1: " + name(0) + ", drive 2: " + name(1));
+}
+
 static void save_screenshot_dialog() {
     GtkWidget* dlg = gtk_file_chooser_dialog_new("Save Screenshot", GTK_WINDOW(g_window), GTK_FILE_CHOOSER_ACTION_SAVE,
                                                  "_Cancel", GTK_RESPONSE_CANCEL, "_Save", GTK_RESPONSE_ACCEPT, NULL);
@@ -410,8 +447,15 @@ static gboolean on_key_press(GtkWidget*, GdkEventKey* ev, gpointer) {
         if (shift) back_seconds(5);
         else rewind_dialog();
         return TRUE;
-    case GDK_KEY_F3: insert_disk_dialog(0); return TRUE;
-    case GDK_KEY_F4: insert_disk_dialog(1); return TRUE;
+    case GDK_KEY_F3:
+        if (ctrl) swap_drives();
+        else if (shift) next_disk(0);
+        else insert_disk_dialog(0);
+        return TRUE;
+    case GDK_KEY_F4:
+        if (shift) next_disk(1);
+        else insert_disk_dialog(1);
+        return TRUE;
     case GDK_KEY_F5: cycle_display(); return TRUE;
     case GDK_KEY_F6: e.video.scanlines = !e.video.scanlines; return TRUE;
     case GDK_KEY_F8: e.warp = !e.warp; return TRUE;
@@ -548,6 +592,9 @@ static GtkWidget* build_menus() {
     GtkWidget* file = add_menu(bar, "_File");
     add_item(file, "Insert Disk _1...  (F3)", G_CALLBACK(+[](gpointer) { insert_disk_dialog(0); }));
     add_item(file, "Insert Disk _2...  (F4)", G_CALLBACK(+[](gpointer) { insert_disk_dialog(1); }));
+    add_item(file, "_Next Side in Drive 1  (Shift+F3)", G_CALLBACK(+[](gpointer) { next_disk(0); }));
+    add_item(file, "Ne_xt Side in Drive 2  (Shift+F4)", G_CALLBACK(+[](gpointer) { next_disk(1); }));
+    add_item(file, "S_wap Drives 1 and 2  (Ctrl+F3)", G_CALLBACK(+[](gpointer) { swap_drives(); }));
     add_item(file, "_Eject Disk 1", G_CALLBACK(+[](gpointer) { g_emu->disk.eject(0); }));
     add_item(file, "E_ject Disk 2", G_CALLBACK(+[](gpointer) { g_emu->disk.eject(1); }));
     gtk_menu_shell_append(GTK_MENU_SHELL(file), gtk_separator_menu_item_new());
@@ -599,6 +646,8 @@ static GtkWidget* build_menus() {
             GTK_WINDOW(g_window), GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_OK,
             "F2         Save state (Shift+F2: load state)\n"
             "F3 / F4    Insert disk in drive 1 / 2\n"
+            "Shift+F3   Next side of the disk in drive 1 (Shift+F4: drive 2)\n"
+            "Ctrl+F3    Swap drives 1 and 2\n"
             "F5         Cycle color / green / amber / white monitor\n"
             "F6         Toggle scanlines\n"
             "F7         Rewind (Shift+F7: back 5 seconds)\n"
@@ -778,7 +827,7 @@ static std::string stateFolder() {
 
 static void usage(const char* prog) {
     std::cerr
-        << "Usage: " << prog << " [options] <rom.bin> [disk1] [disk2]\n\n"
+        << "Usage: " << prog << " [options] <rom.bin> [disk1] [disk2] [more disks...]\n\n"
         << "ROM:   12K Apple ][/][+ ROM or 16K Apple //e (enhanced) ROM\n"
         << "Disks: .dsk / .do (DOS 3.3 order), .po (ProDOS order), .nib, .woz\n\n"
         << "Options:\n"
@@ -844,6 +893,7 @@ int main(int argc, char* argv[]) {
     g_emu = &emu;
     emu.wallClock = wallClockSeconds;
     if (!emu.loadROM(rom)) return 1;
+    emu.diskSet = disks;   // more than two: Shift+F3 goes through them
     for (size_t d = 0; d < disks.size() && d < 2; d++) {
         if (!emu.insertDisk((int)d, disks[d], writeProtect))
             std::cerr << "Warning: could not load disk " << d + 1 << ": " << disks[d] << "\n";

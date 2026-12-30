@@ -112,6 +112,28 @@ public:
         return rewind.rewindTo(*this, (size_t)i, err);
     }
 
+    // Switching disks: the next side or disk of the game in a drive, from the
+    // names in its folder (DiskII::nextSide), or else the next of the disks
+    // given on the command line. "" if there is none.
+    std::vector<std::string> diskSet;
+    std::string nextDiskPath(int drive, const std::vector<std::string>& folderNames) const {
+        const DiskII::Drive& drv = disk.drive(drive);
+        if (!drv.loaded) return "";
+        size_t slash = drv.path.find_last_of("/\\:");
+        std::string dir = slash == std::string::npos ? "" : drv.path.substr(0, slash + 1);
+        std::string n = DiskII::nextSide(drv.path.substr(dir.size()), folderNames);
+        if (!n.empty()) return dir + n;
+        for (size_t i = 0; i < diskSet.size() && diskSet.size() > 1; i++)
+            if (diskSet[i] == drv.path) return diskSet[(i + 1) % diskSet.size()];
+        return "";
+    }
+    // The folder a drive's disk is in ("." if none)
+    std::string diskFolder(int drive) const {
+        const std::string& p = disk.drive(drive).path;
+        size_t slash = p.find_last_of("/\\:");
+        return slash == std::string::npos ? "." : p.substr(0, slash + 1);
+    }
+
     // A disk put in drive 1: the save-state slots follow it if nothing was booted yet
     bool insertDisk(int drive, const std::string& path, bool writeProtect = false) {
         if (!disk.loadDisk(drive, path, writeProtect)) return false;
