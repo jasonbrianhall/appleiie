@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/jbhall/software_build/appleiie/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

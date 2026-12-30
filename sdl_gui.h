@@ -65,6 +65,12 @@ public:
 
     // Draw over the 560x384 XRGB framebuffer
     void draw(uint32_t* fb, uint32_t nowMs);
+    // Draw at `scale` pixels per canvas pixel ((W * scale) x (H * scale)
+    // ARGB; alpha 0 is see-through): a layer over a big window, so boxes
+    // stay sharp and text is rendered at that size
+    void draw(uint32_t* pixels, int scale, uint32_t nowMs);
+    // Whether draw() puts anything on the screen now
+    bool showing(uint32_t nowMs) const;
 
     GuiHost& host;
     std::string startDir = ".";   // where the disk browser starts
@@ -76,6 +82,7 @@ private:
     friend class RewindDialog;
     friend class SlotsDialog;
     void runItem(int menu, int item);
+    void drawAt(uint32_t* pixels, int scale, bool layer, uint32_t nowMs);
     int menuAt(int x, int y) const;
     int itemAt(int menu, int x, int y) const;
     void menuBox(int menu, int& x, int& y, int& w, int& h) const;

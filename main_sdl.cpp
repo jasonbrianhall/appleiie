@@ -208,6 +208,36 @@ static void presentIndexed(SDL_Surface* screen) {
     }
 }
 
+// The whole-number scale the picture is shown at (0: less than 1x)
+static int pictureScale(SDL_Surface* screen) {
+    return std::min(screen->w / FBW, screen->h / FBH);
+}
+
+// Desktop, picture shown 2x or more: the menus are drawn on a layer of
+// their own at the window's resolution (sharp boxes, text rendered at that
+// size, as in WarpNES) instead of on the 560x384 picture and blown up
+static bool guiOnLayer() {
+    if (IS_DOS || screenIndexed) return false;
+    SDL_Surface* screen = SDL_GetWindowSurface(window);
+    return screen && pictureScale(screen) >= 2;
+}
+
+static void drawGuiLayer(SDL_Surface* screen) {
+    static SDL_Surface* layer = nullptr;
+    Uint32 now = SDL_GetTicks();
+    if (!gui->showing(now)) return;
+    if (!layer || layer->w != dest.w || layer->h != dest.h) {
+        if (layer) SDL_DestroySurface(layer);
+        layer = SDL_CreateSurface(dest.w, dest.h, SDL_PIXELFORMAT_ARGB8888);
+        if (!layer) return;
+        SDL_SetSurfaceBlendMode(layer, SDL_BLENDMODE_BLEND);
+    }
+    if (layer->pitch != layer->w * 4) return;   // (never: 32-bit rows are not padded)
+    memset(layer->pixels, 0, (size_t)layer->pitch * layer->h);
+    gui->draw((uint32_t*)layer->pixels, dest.w / Gui::W, now);
+    SDL_BlitSurface(layer, nullptr, screen, &dest);
+}
+
 static void present() {
     SDL_Surface* screen = SDL_GetWindowSurface(window);
     if (!screen) return;
@@ -219,7 +249,7 @@ static void present() {
         presentIndexed(screen);
     } else {
         // Largest whole-number scale that fits; shrink to fit if even 1x is too big
-        int scale = std::min(screen->w / FBW, screen->h / FBH);
+        int scale = pictureScale(screen);
         if (scale >= 1) {
             dest.w = FBW * scale;
             dest.h = FBH * scale;
@@ -235,13 +265,14 @@ static void present() {
         else
             SDL_BlitSurfaceScaled(fbSurface, nullptr, screen, &dest,
                                   scale >= 1 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+        if (guiOnLayer()) drawGuiLayer(screen);
     }
     SDL_UpdateWindowSurface(window);
 }
 
 static void renderFrame() {
     emu->video.render(emu->frameCount());
-    gui->draw(emu->video.framebuffer, SDL_GetTicks());
+    if (!guiOnLayer()) gui->draw(emu->video.framebuffer, SDL_GetTicks());
 }
 
 void Host::screenshot() {

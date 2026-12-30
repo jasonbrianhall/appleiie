@@ -1,0 +1,3 @@
+/home/jbhall/software_build/appleiie/CMakeFiles/appleiie.dir
+/home/jbhall/software_build/appleiie/CMakeFiles/edit_cache.dir
+/home/jbhall/software_build/appleiie/CMakeFiles/rebuild_cache.dir

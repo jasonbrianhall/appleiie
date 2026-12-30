@@ -13,8 +13,15 @@
 
 // ---------------------------------------------------------------- canvas
 
-static uint32_t* cv = nullptr;   // 560x384 framebuffer, drawn at 2x
-static const int FBW = 560, FBH = 384, S = 2;
+// The canvas being drawn on: Gui::W x Gui::H canvas pixels, each S x S
+// real pixels. Over the Apple picture (560x384) S is 2; on a big window the
+// desktop builds draw the GUI on its own layer at the window's resolution,
+// so boxes stay sharp and the text is rendered at that size (DejaVu Sans
+// Mono, a TrueType font) instead of being blown up. Pixels are ARGB: on the
+// layer, alpha 0 is see-through.
+static uint32_t* cv = nullptr;
+static int S = 2, FBW = 560, FBH = 384;
+static bool onLayer = false;   // drawing on a see-through layer, not over the picture
 
 static const uint32_t C_FACE = 0xC0C0C0, C_LIGHT = 0xFFFFFF, C_SHADOW = 0x808080, C_DARK = 0x000000;
 static const uint32_t C_TITLE = 0x000080, C_TEXT = 0x000000, C_WHITE = 0xFFFFFF, C_GRAY = 0x808080;
@@ -25,6 +32,7 @@ static const int CHAR_W = 6, LINE_H = 10, BAR_H = 11;
 static void fill(int x, int y, int w, int h, uint32_t c) {
     int x0 = std::max(0, x * S), y0 = std::max(0, y * S);
     int x1 = std::min(FBW, (x + w) * S), y1 = std::min(FBH, (y + h) * S);
+    c |= 0xFF000000u;
     for (int py = y0; py < y1; py++) {
         uint32_t* row = cv + py * FBW;
         for (int px = x0; px < x1; px++) row[px] = c;
@@ -53,7 +61,109 @@ static uint32_t mix(uint32_t d, uint32_t c, int a) {  // a/255 of c over d
     return (r << 16) | (g << 8) | b;
 }
 
+// a/255 of colour c over pixel d; over a see-through pixel, c that opaque
+static void blend(uint32_t& d, uint32_t c, int a) {
+    if (onLayer && !(d >> 24)) d = ((uint32_t)a << 24) | (c & 0xFFFFFF);
+    else d = 0xFF000000u | mix(d, c, a);
+}
+
+#ifndef __DJGPP__
+// ---- DejaVu Sans Mono at any size (desktop), with stb_truetype; the same
+// font and placement as WarpNES's menus
+#define STB_TRUETYPE_IMPLEMENTATION
+#define STBTT_STATIC
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+#include "third_party/stb_truetype.h"
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+#include "third_party/DejaVuMono.h"
+#include <map>
+
+struct GlyphImage { int x0 = 0, y0 = 0, w = 0, h = 0; std::vector<uint8_t> a; };
+static std::vector<uint8_t> ttfData;
+static stbtt_fontinfo ttf;
+static int ttfState = 0;   // 0 not loaded yet, 1 ready, -1 failed
+
+static bool loadTTF() {
+    if (ttfState) return ttfState > 0;
+    ttfState = -1;
+    static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int map[256];
+    for (int i = 0; i < 256; i++) map[i] = -1;
+    for (int i = 0; i < 64; i++) map[(unsigned char)b64[i]] = i;
+    ttfData.reserve(DEJAVU_REGULAR_FONT_ORIGINAL_SIZE);
+    unsigned int acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < DEJAVU_REGULAR_FONT_B64_SIZE; i++) {
+        int v = map[(unsigned char)DEJAVU_REGULAR_FONT_B64[i]];
+        if (v < 0) continue;   // '=' padding
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; ttfData.push_back((uint8_t)(acc >> bits)); }
+    }
+    if (ttfData.size() != DEJAVU_REGULAR_FONT_ORIGINAL_SIZE) return false;
+    if (!stbtt_InitFont(&ttf, ttfData.data(), stbtt_GetFontOffsetForIndex(ttfData.data(), 0))) return false;
+    ttfState = 1;
+    return true;
+}
+
+// The glyph for ch at scale s (a 6s x 10s cell), rendered once and kept
+static const GlyphImage* ttfGlyph(unsigned char ch, int s) {
+    static std::map<int, std::vector<GlyphImage>> cache;
+    auto it = cache.find(s);
+    if (it == cache.end()) {
+        if (!loadTTF()) return nullptr;
+        std::vector<GlyphImage> set(95);
+        float sc = stbtt_ScaleForMappingEmToPixels(&ttf, 10.0f * s);
+        for (int c = 33; c <= 126; c++) {
+            GlyphImage& g = set[c - 32];
+            int x1, y1;
+            stbtt_GetCodepointBitmapBox(&ttf, c, sc, sc, &g.x0, &g.y0, &x1, &y1);
+            g.w = x1 - g.x0;
+            g.h = y1 - g.y0;
+            if (g.w <= 0 || g.h <= 0) { g.w = g.h = 0; continue; }
+            g.a.resize((size_t)g.w * g.h);
+            stbtt_MakeCodepointBitmap(&ttf, g.a.data(), g.w, g.h, g.w, sc, sc, c);
+        }
+        it = cache.emplace(s, std::move(set)).first;
+    }
+    return &it->second[ch - 32];
+}
+#endif
+
+// Text in the GUI font. y is the top of the 8-pixel glyph box (the 6x10
+// cell starts a line above it, the baseline is at y + 7). Over the picture
+// (S = 2) and on MS-DOS: the hinted bitmap font; larger: the TrueType font
+// rendered at that size.
 static void text(int x, int y, const std::string& s, uint32_t c) {
+#ifndef __DJGPP__
+    if (S > 2 && loadTTF()) {
+        for (size_t i = 0; i < s.size(); i++, x += CHAR_W) {
+            unsigned char ch = (unsigned char)s[i];
+            if (ch == ' ') continue;
+            if (ch < 33 || ch > 126) ch = '?';
+            const GlyphImage* gl = ttfGlyph(ch, S);
+            if (!gl || !gl->w) continue;
+            int ox = x * S + gl->x0, oy = (y + 7) * S + gl->y0;
+            for (int r = 0; r < gl->h; r++) {
+                int py = oy + r;
+                if (py < 0 || py >= FBH) continue;
+                const uint8_t* src = &gl->a[(size_t)r * gl->w];
+                uint32_t* row = cv + py * FBW;
+                for (int k = 0; k < gl->w; k++) {
+                    int a = src[k], px = ox + k;
+                    if (!a || px < 0 || px >= FBW) continue;
+                    blend(row[px], c, a);
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (size_t i = 0; i < s.size(); i++, x += CHAR_W) {
         unsigned char ch = (unsigned char)s[i];
         if (ch == ' ') continue;
@@ -69,7 +179,7 @@ static void text(int x, int y, const std::string& s, uint32_t c) {
                 for (int dy = 0; dy < S; dy++)
                     for (int dx = 0; dx < S; dx++) {
                         uint32_t& d = cv[(py + dy) * FBW + px + dx];
-                        d = a >= GUI_FONT_LEVELS ? c : mix(d, c, a * 255 / GUI_FONT_LEVELS);
+                        blend(d, c, a >= GUI_FONT_LEVELS ? 255 : a * 255 / GUI_FONT_LEVELS);
                     }
             }
         }
@@ -135,7 +245,7 @@ static void blitThumb(int x, int y, int w, int h, const std::vector<uint16_t>& p
             if (x0 + px < 0 || x0 + px >= FBW) continue;
             uint16_t c = src[px * tw / dw];
             uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-            row[x0 + px] = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+            row[x0 + px] = 0xFF000000u | ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
         }
     }
 }
@@ -321,7 +431,12 @@ public:
         window(x, y, w, h, "Insert Disk in Drive " + std::to_string(drive + 1));
         const DiskII::Drive& drv = gui.host.emu().disk.drive(drive);
         std::string inDrive = drv.loaded ? drv.path.substr(drv.path.find_last_of("/\\") + 1) : "(empty)";
-        text(x + 6, y + 15, fitText("In drive: " + inDrive, w - 12), C_TEXT);
+        // "In drive: ..." on the left, the folder shown on the right (gray)
+        std::string inLine = fitText("In drive: " + inDrive, (w - 12) / 2);
+        text(x + 6, y + 15, inLine, C_TEXT);
+        int dirW = w - 12 - textWidth(inLine) - CHAR_W * 2;
+        std::string dirText = fitText(dir, dirW, true);
+        text(x + w - 6 - textWidth(dirText), y + 15, dirText, C_SHADOW);
         // list box
         int lh = rows * LINE_H + 4;
         fill(listX, listY, listW, lh, C_WHITE);
@@ -346,7 +461,6 @@ public:
             int ty = listY + 2 + (lh - 4 - th) * top / std::max(1, n - rows);
             fill(listX + listW - 5, ty, 3, th, C_SHADOW);
         }
-        text(x + 6, listY - 10, fitText(dir, w - 12, true), C_SHADOW);
         bInsert.draw();
         bEject.draw();
         bCancel.draw();
@@ -1115,8 +1229,25 @@ bool Gui::mouseWheel(int dy, uint32_t now) {
     return barOpen;
 }
 
+bool Gui::showing(uint32_t now) const {
+    return barOpen || dialog || pendingMessage || (toastStart && now - toastStart < 2500) ||
+           (mouseSeen && now - lastMouseMove < 2500) || host.drawsOwnCursor();
+}
+
 void Gui::draw(uint32_t* fb, uint32_t now) {
-    cv = fb;
+    drawAt(fb, 2, false, now);
+}
+
+void Gui::draw(uint32_t* pixels, int scale, uint32_t now) {
+    drawAt(pixels, scale, true, now);
+}
+
+void Gui::drawAt(uint32_t* pixels, int scale, bool layer, uint32_t now) {
+    onLayer = layer;
+    cv = pixels;
+    S = std::max(1, scale);
+    FBW = W * S;
+    FBH = H * S;
     bool recentMouse = mouseSeen && now - lastMouseMove < 2500;
     std::vector<Menu> m = buildMenus(host);
 
