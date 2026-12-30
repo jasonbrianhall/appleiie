@@ -222,20 +222,26 @@ static bool guiOnLayer() {
     return screen && pictureScale(screen) >= 2;
 }
 
+// The menus are drawn at a whole-number scale (the largest that fits the
+// picture) and stretched the rest of the way, so they line up with it
 static void drawGuiLayer(SDL_Surface* screen) {
     static SDL_Surface* layer = nullptr;
     Uint32 now = SDL_GetTicks();
     if (!gui->showing(now)) return;
-    if (!layer || layer->w != dest.w || layer->h != dest.h) {
+    int s = std::max(1, std::min(dest.w / Gui::W, dest.h / Gui::H));
+    if (!layer || layer->w != Gui::W * s || layer->h != Gui::H * s) {
         if (layer) SDL_DestroySurface(layer);
-        layer = SDL_CreateSurface(dest.w, dest.h, SDL_PIXELFORMAT_ARGB8888);
+        layer = SDL_CreateSurface(Gui::W * s, Gui::H * s, SDL_PIXELFORMAT_ARGB8888);
         if (!layer) return;
         SDL_SetSurfaceBlendMode(layer, SDL_BLENDMODE_BLEND);
     }
     if (layer->pitch != layer->w * 4) return;   // (never: 32-bit rows are not padded)
     memset(layer->pixels, 0, (size_t)layer->pitch * layer->h);
-    gui->draw((uint32_t*)layer->pixels, dest.w / Gui::W, now);
-    SDL_BlitSurface(layer, nullptr, screen, &dest);
+    gui->draw((uint32_t*)layer->pixels, s, now);
+    if (layer->w == dest.w && layer->h == dest.h)
+        SDL_BlitSurface(layer, nullptr, screen, &dest);
+    else
+        SDL_BlitSurfaceScaled(layer, nullptr, screen, &dest, SDL_SCALEMODE_LINEAR);
 }
 
 static void present() {
@@ -248,23 +254,38 @@ static void present() {
     if (screenIndexed) {
         presentIndexed(screen);
     } else {
-        // Largest whole-number scale that fits; shrink to fit if even 1x is too big
-        int scale = pictureScale(screen);
-        if (scale >= 1) {
-            dest.w = FBW * scale;
-            dest.h = FBH * scale;
-        } else {
-            double s = std::min((double)screen->w / FBW, (double)screen->h / FBH);
-            dest.w = (int)(FBW * s);
-            dest.h = (int)(FBH * s);
-        }
+        // Fill the window (or the screen, full screen) keeping the shape.
+        // Whole-number scales are drawn with square pixels; in between, the
+        // picture is blown up to the next whole number with square pixels
+        // and then smoothed down to fit, which keeps it sharp without
+        // uneven rows.
+        double s = std::min((double)screen->w / FBW, (double)screen->h / FBH);
+        if (IS_DOS && s >= 1) s = (int)s;   // DOS: whole numbers only (speed)
+        dest.w = (int)(FBW * s);
+        dest.h = (int)(FBH * s);
         dest.x = (screen->w - dest.w) / 2;
         dest.y = (screen->h - dest.h) / 2;
-        if (dest.w == FBW && dest.h == FBH)
+        int whole = (int)s;
+        if (dest.w == FBW && dest.h == FBH) {
             SDL_BlitSurface(fbSurface, nullptr, screen, &dest);
-        else
-            SDL_BlitSurfaceScaled(fbSurface, nullptr, screen, &dest,
-                                  scale >= 1 ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR);
+        } else if (whole >= 1 && dest.w == FBW * whole && dest.h == FBH * whole) {
+            SDL_BlitSurfaceScaled(fbSurface, nullptr, screen, &dest, SDL_SCALEMODE_NEAREST);
+        } else if (s > 1) {
+            static SDL_Surface* big = nullptr;
+            int k = whole + 1;
+            if (!big || big->w != FBW * k || big->h != FBH * k) {
+                if (big) SDL_DestroySurface(big);
+                big = SDL_CreateSurface(FBW * k, FBH * k, SDL_PIXELFORMAT_XRGB8888);
+            }
+            if (big) {
+                SDL_BlitSurfaceScaled(fbSurface, nullptr, big, nullptr, SDL_SCALEMODE_NEAREST);
+                SDL_BlitSurfaceScaled(big, nullptr, screen, &dest, SDL_SCALEMODE_LINEAR);
+            } else {
+                SDL_BlitSurfaceScaled(fbSurface, nullptr, screen, &dest, SDL_SCALEMODE_NEAREST);
+            }
+        } else {
+            SDL_BlitSurfaceScaled(fbSurface, nullptr, screen, &dest, SDL_SCALEMODE_LINEAR);
+        }
         if (guiOnLayer()) drawGuiLayer(screen);
     }
     SDL_UpdateWindowSurface(window);
