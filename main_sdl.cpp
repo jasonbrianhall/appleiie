@@ -264,10 +264,35 @@ static void toCanvas(float wx, float wy, int& cx, int& cy) {
     cy = (int)((wy - dest.y) * Gui::H / dest.h);
 }
 
+// Mouse joystick: where the pointer is over the picture is where the stick is
+static void mouseJoystick(int cx, int cy) {
+    emu->mousePaddle[0] = (uint8_t)std::max(0, std::min(255, cx * 255 / (Gui::W - 1)));
+    emu->mousePaddle[1] = (uint8_t)std::max(0, std::min(255, cy * 255 / (Gui::H - 1)));
+}
+
 // ---------------------------------------------------------------------------
 // Keyboard
 
 static int keysHeld = 0;
+
+// The numeric keypad as a joystick (Emulator::KP_...), or -1
+static int keypadFor(SDL_Scancode sc) {
+    switch (sc) {
+    case SDL_SCANCODE_KP_0: return Emulator::KP_0;
+    case SDL_SCANCODE_KP_1: return Emulator::KP_1;
+    case SDL_SCANCODE_KP_2: return Emulator::KP_2;
+    case SDL_SCANCODE_KP_3: return Emulator::KP_3;
+    case SDL_SCANCODE_KP_4: return Emulator::KP_4;
+    case SDL_SCANCODE_KP_5: return Emulator::KP_5;
+    case SDL_SCANCODE_KP_6: return Emulator::KP_6;
+    case SDL_SCANCODE_KP_7: return Emulator::KP_7;
+    case SDL_SCANCODE_KP_8: return Emulator::KP_8;
+    case SDL_SCANCODE_KP_9: return Emulator::KP_9;
+    case SDL_SCANCODE_KP_PERIOD: return Emulator::KP_DOT;
+    case SDL_SCANCODE_KP_ENTER: return Emulator::KP_ENTER;
+    default: return -1;
+    }
+}
 
 static int appleKeyFor(const SDL_KeyboardEvent& k) {
     switch (k.key) {
@@ -312,9 +337,15 @@ static void onKeyDown(const SDL_KeyboardEvent& k) {
         return;
     }
     if (gui->keyDown(k.scancode, (int)base, ctrl, shift, SDL_GetTicks())) return;
+    if (e.keypadKey(keypadFor(k.scancode), true)) return;
 
     switch (k.scancode) {
     case SDL_SCANCODE_F1: gui->showKeys(); return;
+    case SDL_SCANCODE_F2: gui->openStates(!shift); return;
+    case SDL_SCANCODE_F7:
+        if (shift) gui->backSeconds(5);
+        else gui->openRewind();
+        return;
     case SDL_SCANCODE_F3: gui->openDiskBrowser(0); return;
     case SDL_SCANCODE_F4: gui->openDiskBrowser(1); return;
     case SDL_SCANCODE_F5: {
@@ -354,6 +385,11 @@ static void onKeyDown(const SDL_KeyboardEvent& k) {
 
 static void onKeyUp(const SDL_KeyboardEvent& k) {
     Emulator& e = *emu;
+    int kp = keypadFor(k.scancode);
+    if (kp >= 0 && e.keypadDown[kp]) {
+        e.keypadDown[kp] = false;
+        return;
+    }
     switch (k.scancode) {
     case SDL_SCANCODE_LALT: case SDL_SCANCODE_LGUI: e.appleKey[0] = false; return;
     case SDL_SCANCODE_RALT: case SDL_SCANCODE_RGUI: e.appleKey[1] = false; return;
@@ -420,8 +456,12 @@ static void usage(const char* prog) {
             "  -fullscreen    start full screen (desktop)\n"
             "  -type TEXT     type TEXT after boot (\\n = Return, \\p = pause 1 s)\n"
             "  -input FILE    type the contents of FILE\n"
-            "Keys: F10 or right-click menus, F1 help, F3/F4 insert disk, F5 monitor,\n"
-            "      F6 scanlines, F8 warp, F9 mute, F11 full screen, F12 reset,\n"
+            "  -state FILE    start from a save state (.st1 ... .st4)\n"
+            "  -joystick M    auto (gamepad, else the numeric keypad), gamepad,\n"
+            "                 keypad, mouse or none\n"
+            "Keys: F10 or right-click menus, F1 help, F2/Shift+F2 save/load state,\n"
+            "      F3/F4 insert disk, F5 monitor, F6 scanlines, F7 rewind (Shift: back 5 s),\n"
+            "      F8 warp, F9 mute, F11 full screen, F12 reset,\n"
             "      Ctrl+F12 power cycle, Alt = Open/Closed Apple, Ctrl+Q exit",
             prog);
 }
@@ -459,7 +499,7 @@ int main(int argc, char* argv[]) {
     setvbuf(stdout, nullptr, _IONBF, 0);
 #endif
     bool writeProtect = false, mono = false, noSound = false, warp = false, fullscreen = false;
-    std::string rom, inputFile, typeText;
+    std::string rom, inputFile, typeText, stateFile, joyMode;
     std::vector<std::string> disks;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -473,6 +513,8 @@ int main(int argc, char* argv[]) {
         else if (al == "-fullscreen") fullscreen = true;
         else if (al == "-type") typeText = next();
         else if (al == "-input") inputFile = next();
+        else if (al == "-state") stateFile = next();
+        else if (al == "-joystick") joyMode = next();
         else if (al == "-h" || al == "-help" || al == "--help" || al == "/?") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] == '-') { usage(argv[0]); return 1; }
         else if (rom.empty() && !isDiskImage(a)) rom = a;
@@ -495,11 +537,33 @@ int main(int argc, char* argv[]) {
     e.wallClock = wallClock;
     if (!e.loadROM(rom)) return 1;
     for (size_t d = 0; d < disks.size() && d < 2; d++)
-        if (!e.disk.loadDisk((int)d, disks[d], writeProtect))
+        if (!e.insertDisk((int)d, disks[d], writeProtect))
             SDL_Log("Could not load disk %d: %s", (int)d + 1, disks[d].c_str());
     if (mono) e.video.displayType = AppleIIVideo::MONO_GREEN;
     e.warp = warp;
+    static const char* joyNames[] = {"auto", "gamepad", "keypad", "mouse", "none"};
+    for (char& c : joyMode) c = (char)tolower((unsigned char)c);
+    for (int m = 0; m <= Emulator::JOY_NONE; m++)
+        if (joyMode == joyNames[m]) e.joyMode = (Emulator::JoyMode)m;
+    if (!joyMode.empty() && e.joyMode == Emulator::JOY_AUTO && joyMode != "auto")
+        SDL_Log("Unknown -joystick %s (auto, gamepad, keypad, mouse or none)", joyMode.c_str());
     e.powerCycle();
+    // Save states: STATES next to the program on DOS, the per-user folder
+    // elsewhere. Rewind: a snapshot every second, five minutes of them;
+    // MS-DOS keeps less (DOS boxes often have 16-32 MB).
+    if (IS_DOS) {
+        e.stateFolder = "STATES";
+        e.rewind.setLimits(1.0, 300, 8u << 20);
+    } else {
+        char* pref = SDL_GetPrefPath("", "appleiie");
+        e.stateFolder = std::string(pref ? pref : "") + "states";
+        if (pref) SDL_free(pref);
+        e.rewind.setLimits(1.0, 300, 64u << 20);
+    }
+    if (!stateFile.empty()) {
+        std::string err;
+        if (!e.loadStateFile(stateFile, err)) SDL_Log("Could not load %s: %s", stateFile.c_str(), err.c_str());
+    }
     if (!inputFile.empty()) {
         std::ifstream in(inputFile);
         if (in) e.typeText(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
@@ -539,20 +603,26 @@ int main(int argc, char* argv[]) {
             case SDL_EVENT_MOUSE_MOTION: {
                 int cx, cy;
                 toCanvas(ev.motion.x, ev.motion.y, cx, cy);
-                gui->mouseMove(cx, cy, SDL_GetTicks());
+                if (!gui->mouseMove(cx, cy, SDL_GetTicks()) && e.mouseIsJoystick()) mouseJoystick(cx, cy);
                 break;
             }
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
             case SDL_EVENT_MOUSE_BUTTON_UP: {
                 int cx, cy;
+                bool down = ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
                 toCanvas(ev.button.x, ev.button.y, cx, cy);
-                gui->mouseButton(cx, cy, ev.button.button, ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_GetTicks());
+                if (!gui->mouseButton(cx, cy, ev.button.button, down, SDL_GetTicks()) && e.mouseIsJoystick()) {
+                    if (ev.button.button == SDL_BUTTON_LEFT) e.mouseButton[0] = down;
+                    if (ev.button.button == SDL_BUTTON_RIGHT) e.mouseButton[1] = down;
+                }
                 break;
             }
             case SDL_EVENT_MOUSE_WHEEL:
                 gui->mouseWheel(ev.wheel.y > 0 ? 1 : (ev.wheel.y < 0 ? -1 : 0), SDL_GetTicks());
                 break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                e.releaseKeypad();
+                e.mouseButton[0] = e.mouseButton[1] = false;
                 keysHeld = 0;
                 e.keyboard.setKeyHeld(false);
                 e.appleKey[0] = e.appleKey[1] = false;
@@ -583,6 +653,8 @@ int main(int argc, char* argv[]) {
         updateJoystick();
         if (!gui->active()) e.advance(elapsed, IS_DOS ? 0.02 : 0.010);
         pumpAudio();
+        std::string diskWarning = e.disk.takeWarning();
+        if (!diskWarning.empty()) gui->showMessage("Disk not fully saved", diskWarning);
 
         // Draw on time, or after enough passes even if the clock looks stuck
         if (now - lastFrame >= frameInterval || ++passesSinceFrame >= 200) {

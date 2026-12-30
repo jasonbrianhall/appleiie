@@ -23,6 +23,8 @@ set(APPLEIIE_SOURCES
     disk.cpp
     ppu.cpp
     speaker.cpp
+    savestate.cpp
+    rewind.cpp
 )
 if(WIN32)
     list(APPEND APPLEIIE_SOURCES res/appleiie.rc)

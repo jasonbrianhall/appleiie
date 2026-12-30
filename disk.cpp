@@ -1,4 +1,5 @@
 #include "disk.h"
+#include "savestate.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -96,7 +97,7 @@ void DiskII::nibblizeTrack(const uint8_t* sectors, uint8_t* out, int track, Imag
     while (pos < NIB_TRACK_BYTES) out[pos++] = 0xFF;
 }
 
-bool DiskII::denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, ImageFormat fmt) {
+int DiskII::denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, ImageFormat fmt) {
     static int8_t decode[256];
     static bool init = false;
     if (!init) {
@@ -145,7 +146,7 @@ bool DiskII::denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, Im
         if (!found[sec]) { found[sec] = true; foundCount++; }
         i = d + 342;
     }
-    return foundCount == SECTORS;
+    return foundCount;
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +190,7 @@ bool DiskII::loadDisk(int d, const std::string& filename, bool writeProtect) {
         drv.image = data;
         drv.writeProtected = drv.writeProtected || writeProtect || access(filename.c_str(), W_OK) != 0;
         drv.loaded = true;
+        drv.gen = ++genCounter;
         everLoaded = true;
         wozLastCycle = now();
         printf("Drive %d: %s (WOZ%c bitstream, %zu tracks%s)\n", d + 1, filename.c_str(), data[3],
@@ -244,6 +246,7 @@ bool DiskII::loadDisk(int d, const std::string& filename, bool writeProtect) {
     }
     drv.writeProtected = writeProtect || access(filename.c_str(), W_OK) != 0;
     drv.loaded = true;
+    drv.gen = ++genCounter;
     everLoaded = true;
 
     static const char* names[] = {"DOS 3.3 order", "ProDOS order", "nibble"};
@@ -263,11 +266,30 @@ bool DiskII::flush(int d) {
     } else if (drv.format == FORMAT_NIB) {
         drv.image = drv.nibbles;
     } else {
+        // Sectors that can't be decoded keep their previous contents: the
+        // program wrote them in a form a .dsk/.po file can't hold (its own
+        // format, or copy protection). Say so once for each such track.
+        std::string bad;
+        int badSectors = 0;
         for (int t = 0; t < drv.numTracks; t++) {
             uint8_t* sectors = &drv.image[(size_t)t * SECTOR_TRACK_BYTES];
-            if (!denibblizeTrack(&drv.nibbles[(size_t)t * NIB_TRACK_BYTES], sectors, t, drv.format)) {
-                // Sectors that could not be decoded keep their previous contents.
+            int found = denibblizeTrack(&drv.nibbles[(size_t)t * NIB_TRACK_BYTES], sectors, t, drv.format);
+            if (found < SECTORS && !(drv.warnedTracks & (1ull << t))) {
+                drv.warnedTracks |= 1ull << t;
+                badSectors += SECTORS - found;
+                bad += (bad.empty() ? "" : ", ") + std::to_string(t);
             }
+        }
+        if (badSectors) {
+            std::string name = drv.path.substr(drv.path.find_last_of("/\\") + 1);
+            std::string msg = "Drive " + std::to_string(d + 1) + ": " + std::to_string(badSectors) + " sector" +
+                              (badSectors == 1 ? "" : "s") + " on track" + (bad.find(',') == std::string::npos ? " " : "s ") +
+                              bad + " couldn't be saved to " + name +
+                              ".\nThe program wrote them in a form a ." + lowerExt(drv.path) +
+                              " file can't hold, so the file keeps what was there before.\n"
+                              "A .woz or .nib image keeps everything.";
+            fprintf(stderr, "%s\n", msg.c_str());
+            warning = warning.empty() ? msg : warning + "\n\n" + msg;
         }
     }
     std::ofstream out(drv.path, std::ios::binary | std::ios::trunc);
@@ -289,6 +311,7 @@ void DiskII::eject(int d) {
     int ht = drives[d].halfTrack;
     drives[d] = Drive();
     drives[d].halfTrack = ht;
+    drives[d].gen = ++genCounter;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +367,7 @@ void DiskII::writeNibble(uint8_t value) {
     if (!drv.writeProtected) {
         drv.nibbles[(size_t)track * NIB_TRACK_BYTES + drv.nibblePos] = value;
         drv.dirty = true;
+        drv.gen = ++genCounter;
     }
     drv.nibblePos = (drv.nibblePos + 1) % NIB_TRACK_BYTES;
 }
@@ -579,6 +603,7 @@ void DiskII::wozAdvance() {
                 uint8_t mask = 0x80 >> (drv.bitPos & 7);
                 byte = bit ? (byte | mask) : (byte & ~mask);
                 drv.dirty = true;
+                drv.gen = ++genCounter;
             }
             drv.bitPos = (drv.bitPos + 1) % len;
             continue;
@@ -614,4 +639,154 @@ uint8_t DiskII::wozRead() {
     double hold = drives[curDrive].cyclesPerBit * 2;
     if ((latch & 0x80) && (double)(now() - latchCycle) < hold) return latch;
     return shiftReg;
+}
+
+// ---------------------------------------------------------------------------
+// Save states
+
+uint64_t DiskII::genCounter = 0;
+
+std::shared_ptr<const DiskII::Drive> DiskII::shareDrive(int d) const {
+    if (!shared[d] || shared[d]->gen != drives[d].gen) shared[d] = std::make_shared<const Drive>(drives[d]);
+    return shared[d];
+}
+
+static void writeDrive(StateWriter& w, const DiskII::Drive& drv) {
+    w.b(drv.loaded);
+    w.str(drv.path);
+    w.b(drv.writeProtected);
+    w.b(drv.dirty);
+    w.u8((uint8_t)drv.format);
+    w.u32((uint32_t)drv.numTracks);
+    w.vec(drv.image);
+    w.vec(drv.nibbles);
+    w.bytes(drv.tmap, sizeof(drv.tmap));
+    w.u32((uint32_t)drv.wozTracks.size());
+    for (const DiskII::WozTrack& t : drv.wozTracks) {
+        w.vec(t.bits);
+        w.u32(t.bitCount);
+        w.u64(t.fileOffset);
+    }
+    w.f64(drv.cyclesPerBit);
+}
+
+static void readDrive(StateReader& r, DiskII::Drive& drv) {
+    drv.loaded = r.b();
+    drv.path = r.str();
+    drv.writeProtected = r.b();
+    drv.dirty = r.b();
+    drv.format = (DiskII::ImageFormat)(r.u8() & 3);
+    drv.numTracks = (int)r.u32();
+    drv.image = r.vec();
+    drv.nibbles = r.vec();
+    r.bytes(drv.tmap, sizeof(drv.tmap));
+    uint32_t n = r.u32();
+    drv.wozTracks.clear();
+    for (uint32_t i = 0; i < n && i < 1000 && r.ok; i++) {
+        DiskII::WozTrack t;
+        t.bits = r.vec();
+        t.bitCount = r.u32();
+        t.fileOffset = (size_t)r.u64();
+        if (t.bits.size() < (t.bitCount + 7) / 8) t.bitCount = (uint32_t)t.bits.size() * 8;
+        drv.wozTracks.push_back(std::move(t));
+    }
+    drv.cyclesPerBit = r.f64();
+    // Don't trust sizes from a file further than the code that reads them
+    if (drv.numTracks < 0 || drv.numTracks > DiskII::MAX_TRACKS ||
+        (drv.format != DiskII::FORMAT_WOZ && drv.loaded &&
+         drv.nibbles.size() < (size_t)drv.numTracks * DiskII::NIB_TRACK_BYTES) ||
+        !(drv.cyclesPerBit > 0.5 && drv.cyclesPerBit < 64))
+        r.ok = false;
+}
+
+void DiskII::saveState(StateWriter& w, bool withDisks) const {
+    w.u8((uint8_t)curDrive);
+    w.u8((uint8_t)phases);
+    for (bool f : {motorOn, q6, q7, latchFull, everLoaded}) w.b(f);
+    w.u8(latch);
+    w.u32(noise);
+    w.u64(motorOffCycle);
+    w.u64(wozLastCycle);
+    w.f64(wozBitFrac);
+    w.u8(shiftReg);
+    w.u64(latchCycle);
+    w.u8(headWindow);
+    w.u8(writeReg);
+    for (int d = 0; d < NUM_DRIVES; d++) {
+        const Drive& drv = drives[d];
+        if (withDisks) writeDrive(w, drv);
+        w.u32((uint32_t)drv.halfTrack);
+        w.u32((uint32_t)drv.nibblePos);
+        w.u32(drv.bitPos);
+        w.u32((uint32_t)drv.lastTrackIndex);
+    }
+}
+
+bool DiskII::loadState(StateReader& r, bool withDisks, const std::shared_ptr<const Drive>* from) {
+    // Read everything first and only change the drives if it all read
+    int cd = r.u8();
+    int ph = r.u8();
+    bool mo = r.b(), nq6 = r.b(), nq7 = r.b(), lf = r.b(), el = r.b();
+    uint8_t la = r.u8();
+    uint32_t no = r.u32();
+    uint64_t moc = r.u64(), wlc = r.u64();
+    double wbf = r.f64();
+    uint8_t sr = r.u8();
+    uint64_t lc = r.u64();
+    uint8_t hw = r.u8(), wr = r.u8();
+    Drive loaded[NUM_DRIVES];
+    int pos[NUM_DRIVES][4];
+    for (int d = 0; d < NUM_DRIVES; d++) {
+        if (withDisks) readDrive(r, loaded[d]);
+        for (int k = 0; k < 4; k++) pos[d][k] = (int)r.u32();
+    }
+    if (!r.ok || cd < 0 || cd >= NUM_DRIVES) return false;
+
+    for (int d = 0; d < NUM_DRIVES; d++) {
+        Drive& drv = drives[d];
+        const Drive* src = withDisks ? &loaded[d] : (from && from[d] ? from[d].get() : nullptr);
+        bool changed = src && (withDisks || src->gen != drv.gen);
+        if (changed) {
+            // A different disk file: save what is in the drive now first, so
+            // nothing written to that file is lost
+            if (drv.loaded && drv.path != src->path) flush(d);
+            uint64_t oldGen = src->gen;
+            drv = *src;
+            if (withDisks) {
+                drv.gen = ++genCounter;
+                if (drv.loaded && access(drv.path.c_str(), W_OK) != 0) {
+                    if (!drv.writeProtected)
+                        fprintf(stderr, "Drive %d: %s can't be written, so it's write-protected\n", d + 1,
+                                drv.path.c_str());
+                    drv.writeProtected = true;
+                }
+            } else {
+                // Rewind: the disk goes back as it was; it is saved to its
+                // file again when the drive stops
+                drv.gen = oldGen;
+                drv.dirty = drv.loaded;
+            }
+        }
+        drv.halfTrack = std::max(0, std::min(pos[d][0], MAX_TRACKS * 2 - 1));
+        drv.nibblePos = pos[d][1] >= 0 && pos[d][1] < NIB_TRACK_BYTES ? pos[d][1] : 0;
+        drv.bitPos = (uint32_t)pos[d][2];
+        drv.lastTrackIndex = pos[d][3];
+        if (drv.lastTrackIndex >= (int)drv.wozTracks.size()) drv.lastTrackIndex = -1;
+        if (drv.lastTrackIndex >= 0 && drv.wozTracks[drv.lastTrackIndex].bitCount &&
+            drv.bitPos >= drv.wozTracks[drv.lastTrackIndex].bitCount)
+            drv.bitPos %= drv.wozTracks[drv.lastTrackIndex].bitCount;
+    }
+    curDrive = cd;
+    phases = ph & 15;
+    motorOn = mo; q6 = nq6; q7 = nq7; latchFull = lf; everLoaded = el;
+    latch = la;
+    noise = no;
+    motorOffCycle = moc;
+    wozLastCycle = wlc;
+    wozBitFrac = wbf;
+    shiftReg = sr;
+    latchCycle = lc;
+    headWindow = hw;
+    writeReg = wr;
+    return true;
 }

@@ -5,6 +5,8 @@
 #include <cstring>
 
 class AppleIIMemory;
+class StateWriter;
+class StateReader;
 
 // MOS 6502 / WDC 65C02 core.  All memory traffic goes through AppleIIMemory
 // so that soft switches, bank switching and peripheral I/O work.
@@ -113,11 +115,16 @@ public:
     // Returns the number of cycles consumed.
     int executeInstruction();
 
+    void saveState(StateWriter& w) const;
+    bool loadState(StateReader& r);
+
     void requestIRQ() { irqRequested = true; }
     void requestNMI() { nmiRequested = true; }
 
 private:
     int extraCycles = 0;
+    void undocumented(uint8_t opcode);   // NMOS only
+    uint16_t undocAddress(uint8_t opcode);
     void interrupt(uint16_t vector);
 };
 

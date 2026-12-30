@@ -1,4 +1,5 @@
 #include "ppu.h"
+#include "savestate.h"
 #include "charset.h"
 #include "memory.h"
 
@@ -128,8 +129,14 @@ void AppleIIVideo::glyphFor(uint8_t code, bool flashOn, int& ascii, bool& invers
         return;
     }
     if (isIIe && altChar) {
+        // $40-$5F is MouseText on an enhanced //e (shown as it is, not
+        // inverse); an unenhanced //e shows inverse upper case there.
+        if (code < 0x60 && mem->model == AppleModel::APPLE_IIE_ENHANCED) {
+            inverse = false;
+            ascii = MOUSETEXT_BASE + (code - 0x40);
+            return;
+        }
         inverse = true;
-        // $40-$5F is MouseText on an enhanced //e; shown as inverse upper case
         ascii = code < 0x60 ? upper(code) : code;
         return;
     }
@@ -151,6 +158,11 @@ char AppleIIVideo::textCharAt(int row, int col) const {
     int ascii;
     bool inv;
     glyphFor(textByte(mem, row, col, textColumns() == 80, displayPage2()), false, ascii, inv);
+    if (ascii >= MOUSETEXT_BASE) {
+        // Nearest plain characters for MouseText (text-only frontend)
+        static const char near[] = "@@>X/V*R<.v^-<#<>v^-L>::[]|*=+#|";
+        return near[ascii - MOUSETEXT_BASE];
+    }
     return (char)(ascii == 0x7F ? ' ' : ascii);
 }
 
@@ -172,7 +184,7 @@ void AppleIIVideo::renderTextLine(int line, bool flashOn) {
         int ascii;
         bool inverse;
         glyphFor(textByte(mem, row, col, c80, p2), flashOn, ascii, inverse);
-        uint8_t bits = CHARSET[ascii - 0x20][cy];
+        uint8_t bits = ascii >= MOUSETEXT_BASE ? MOUSETEXT[ascii - MOUSETEXT_BASE][cy] : CHARSET[ascii - 0x20][cy];
         if (inverse) bits = ~bits & 0x7F;
         int x0 = col * 7 * scale;
         for (int px = 0; px < 7; px++) {
@@ -312,4 +324,29 @@ void AppleIIKeyboard::injectKey(uint8_t key) {
     if (key == '\n') key = '\r';
     latch = key | 0x80;
     waiting = false;
+}
+
+// ---------------------------------------------------------------------------
+// Save states
+
+void AppleIIVideo::saveState(StateWriter& w) const {
+    for (bool f : {text, mixed, page2, hires, an[0], an[1], an[2], an[3], col80, altChar, dhires, isIIe})
+        w.b(f);
+}
+
+bool AppleIIVideo::loadState(StateReader& r) {
+    for (bool* f : {&text, &mixed, &page2, &hires, &an[0], &an[1], &an[2], &an[3], &col80, &altChar, &dhires, &isIIe})
+        *f = r.b();
+    return r.ok;
+}
+
+void AppleIIKeyboard::saveState(StateWriter& w) const {
+    w.u8(latch);
+    w.b(waiting);
+}
+
+bool AppleIIKeyboard::loadState(StateReader& r) {
+    latch = r.u8();
+    waiting = r.b();
+    return r.ok;
 }

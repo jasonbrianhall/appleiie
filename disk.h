@@ -3,8 +3,12 @@
 #define DISK_H
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+class StateWriter;
+class StateReader;
 
 class DiskII {
 public:
@@ -41,6 +45,11 @@ public:
         double cyclesPerBit = 4.0;
         uint32_t bitPos = 0;
         int lastTrackIndex = -1;
+
+        // Changes whenever what is on the disk changes (insert, eject, a
+        // write), so rewind can share one copy between snapshots
+        uint64_t gen = 0;
+        uint64_t warnedTracks = 0;   // tracks already reported as not saved
     };
 
     DiskII();
@@ -54,6 +63,9 @@ public:
     // Write modified tracks back to the image file. Returns false on error.
     bool flush(int drive);
     void flushAll();
+    // A message for the user about the last save (sectors that couldn't be
+    // written to the file), once; empty if there is none
+    std::string takeWarning() { std::string w; w.swap(warning); return w; }
 
     // Controller soft switches $C0E0-$C0EF (offset 0-15)
     uint8_t io(uint8_t offset, bool isWrite, uint8_t value);
@@ -74,8 +86,18 @@ public:
 
     static const uint8_t BOOT_ROM[256];
 
+    // Save states. withDisks: the disks themselves too (save-state files);
+    // without, only where the heads are (rewind keeps the disks with
+    // shareDrive and gives them back to loadState).
+    void saveState(StateWriter& w, bool withDisks) const;
+    bool loadState(StateReader& r, bool withDisks, const std::shared_ptr<const Drive>* shared);
+    // A copy of a drive and its disk, made again only when the disk changed
+    std::shared_ptr<const Drive> shareDrive(int d) const;
+
 private:
     Drive drives[NUM_DRIVES];
+    mutable std::shared_ptr<const Drive> shared[NUM_DRIVES];
+    static uint64_t genCounter;
     int curDrive = 0;
     int phases = 0;
     bool motorOn = false;
@@ -106,7 +128,9 @@ private:
     void writeNibble(uint8_t value);
 
     static void nibblizeTrack(const uint8_t* sectors, uint8_t* out, int track, ImageFormat fmt);
-    static bool denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, ImageFormat fmt);
+    // Returns how many of the 16 sectors it found
+    static int denibblizeTrack(const uint8_t* nib, uint8_t* sectors, int track, ImageFormat fmt);
+    std::string warning;
 };
 
 #endif

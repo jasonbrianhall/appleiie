@@ -9,6 +9,8 @@
 extern std::ofstream debugLog;
 
 class AppleIIMemory;
+class StateWriter;
+class StateReader;
 
 class AppleIIVideo {
 public:
@@ -35,6 +37,11 @@ public:
 
     void reset(bool isIIe);
     void softSwitch(uint8_t lo, bool isIIe);
+
+    // Save states: the soft switches (not the monitor type or scanlines,
+    // which are the user's settings)
+    void saveState(StateWriter& w) const;
+    bool loadState(StateReader& r);
 
     // Render the current screen into framebuffer. frameCount drives flashing text.
     void render(uint64_t frameCount);
@@ -63,6 +70,8 @@ private:
     uint32_t tint(uint32_t rgb) const;
     void putPixel(int x, int line, uint32_t c);
 
+    // ascii: the character, or MOUSETEXT_BASE + n for MouseText symbol n
+    static const int MOUSETEXT_BASE = 0x100;
     void glyphFor(uint8_t code, bool flashOn, int& ascii, bool& inverse) const;
     void renderTextLine(int line, bool flashOn);
     void renderLoresLine(int line);
@@ -84,6 +93,9 @@ public:
     bool anyKeyDown() const { return keyHeld; }
 
     void injectKey(uint8_t key);
+
+    void saveState(StateWriter& w) const;
+    bool loadState(StateReader& r);
     void setKeyHeld(bool held) { keyHeld = held; }
 
 private:

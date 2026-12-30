@@ -43,6 +43,14 @@ public:
     // If discard is true (e.g. running in warp mode) produce no sound.
     void update(uint64_t endCycle, double cpuHz, bool discard);
 
+    // The CPU clock jumped (a save state was loaded): forget clicks
+    // that haven't been turned into sound and carry on from cycle.
+    void resync(uint64_t cycle) {
+        toggles.clear();
+        sampleCycle = (double)cycle;
+        haveStart = true;
+    }
+
 private:
     int rate;
     bool outputOn = false;

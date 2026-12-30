@@ -6,6 +6,8 @@
 #include <string>
 
 class AppleIIVideo;
+class StateWriter;
+class StateReader;
 class AppleIIKeyboard;
 class DiskII;
 class Speaker;
@@ -67,6 +69,12 @@ public:
 
     uint8_t read(uint16_t address);
     void write(uint16_t address, uint8_t value);
+
+    // Save states: RAM and every switch (not the ROM; romCrc() tells
+    // whether a state was made with the same one)
+    void saveState(StateWriter& w) const;
+    bool loadState(StateReader& r);
+    uint32_t romCrc() const;
 
     // Side-effect-free access for the video renderer / debugger
     uint8_t peekMain(uint16_t a) const { return mainRam[a]; }

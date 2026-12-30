@@ -5,7 +5,7 @@
 #   ./appleiie-sdl  SDL3 frontend, built too when SDL3 is found by pkg-config
 #                   (the same frontend as the MS-DOS build in msdos/).
 set -e
-SRCS="instructions.cpp memory.cpp disk.cpp ppu.cpp speaker.cpp"
+SRCS="instructions.cpp memory.cpp disk.cpp ppu.cpp speaker.cpp savestate.cpp rewind.cpp"
 
 AUDIO_FLAGS=""
 if pkg-config --exists libpulse-simple 2>/dev/null; then

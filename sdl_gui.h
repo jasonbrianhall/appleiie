@@ -47,6 +47,9 @@ public:
     void openDiskBrowser(int drive);
     void showMessage(const std::string& title, const std::string& text);
     void showKeys();  // Help > Keys
+    void openRewind();             // F7: pick a point to go back to
+    void backSeconds(int seconds); // Shift+F7
+    void openStates(bool save);    // F2 / Shift+F2: the four slots
 
     // Short notice at the bottom of the screen
     void toast(const std::string& text, uint32_t nowMs);
@@ -68,6 +71,8 @@ private:
     friend class GuiDialog;
     friend class DiskDialog;
     friend class MessageDialog;
+    friend class RewindDialog;
+    friend class SlotsDialog;
     void runItem(int menu, int item);
     int menuAt(int x, int y) const;
     int itemAt(int menu, int x, int y) const;

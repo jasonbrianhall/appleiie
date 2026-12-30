@@ -1,6 +1,7 @@
 #include "memory.h"
 #include "disk.h"
 #include "ppu.h"
+#include "savestate.h"
 #include "speaker.h"
 #include <cstdio>
 #include <cstring>
@@ -303,4 +304,44 @@ uint8_t AppleIIMemory::io(uint16_t a, bool isWrite, uint8_t v) {
     int slot = (lo >> 4) - 8;
     if (slot == 6 && disk) return disk->io(lo & 0x0F, isWrite, v);
     return floatingBus();
+}
+
+// ---------------------------------------------------------------------------
+// Save states
+
+uint32_t AppleIIMemory::romCrc() const {
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < sizeof(rom); i++) {
+        crc ^= rom[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+    }
+    return ~crc;
+}
+
+void AppleIIMemory::saveState(StateWriter& w) const {
+    w.u8((uint8_t)model);
+    w.u32(romCrc());
+    w.bytes(mainRam, sizeof(mainRam));
+    w.bytes(auxRam, sizeof(auxRam));
+    w.bytes(lcBank1Main, sizeof(lcBank1Main));
+    w.bytes(lcBank1Aux, sizeof(lcBank1Aux));
+    for (bool f : {lcReadRam, lcWriteEnable, lcBank2, lcPrewrite, store80, ramRd, ramWrt, intCxRom,
+                   altZp, slotC3Rom, intC8Rom})
+        w.b(f);
+    w.u64(paddleTriggerCycle);
+}
+
+bool AppleIIMemory::loadState(StateReader& r) {
+    // (model and ROM are checked by the caller before anything is changed)
+    r.u8();
+    r.u32();
+    r.bytes(mainRam, sizeof(mainRam));
+    r.bytes(auxRam, sizeof(auxRam));
+    r.bytes(lcBank1Main, sizeof(lcBank1Main));
+    r.bytes(lcBank1Aux, sizeof(lcBank1Aux));
+    for (bool* f : {&lcReadRam, &lcWriteEnable, &lcBank2, &lcPrewrite, &store80, &ramRd, &ramWrt, &intCxRom,
+                    &altZp, &slotC3Rom, &intC8Rom})
+        *f = r.b();
+    paddleTriggerCycle = r.u64();
+    return r.ok;
 }

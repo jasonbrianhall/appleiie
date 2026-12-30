@@ -8,12 +8,14 @@
 #include "disk.h"
 #include "memory.h"
 #include "ppu.h"
+#include "rewind.h"
 #include "speaker.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <string>
 
 static const double CPU_HZ = 1020484.0;      // NTSC Apple II clock
@@ -37,6 +39,38 @@ public:
     uint8_t joyPaddle[4] = {127, 127, 127, 127};
     bool joyButton[3] = {false, false, false};
 
+    // What the Apple's joystick is. Auto: a gamepad if one is plugged in;
+    // without one, the numeric keypad as soon as it is used (until then
+    // the game port reads as empty, so programs that look for a joystick
+    // don't find one).
+    enum JoyMode { JOY_AUTO, JOY_GAMEPAD, JOY_KEYPAD, JOY_MOUSE, JOY_NONE };
+    JoyMode joyMode = JOY_AUTO;
+    // Keypad joystick: 1-9 directions (5 centres), 0 button 0, . or Enter button 1
+    enum { KP_0, KP_1, KP_2, KP_3, KP_4, KP_5, KP_6, KP_7, KP_8, KP_9, KP_DOT, KP_ENTER };
+    bool keypadUsed = false;
+    bool keypadDown[12] = {};
+    // Mouse joystick: position over the picture (0-255) and the two buttons
+    uint8_t mousePaddle[2] = {127, 127};
+    bool mouseButton[2] = {false, false};
+
+    bool keypadIsJoystick() const { return joyMode == JOY_KEYPAD || (joyMode == JOY_AUTO && !joyConnected); }
+    bool mouseIsJoystick() const { return joyMode == JOY_MOUSE; }
+    // A keypad key (KP_...) went down or up. Returns false if the keypad
+    // isn't the joystick now (then the key types as usual).
+    bool keypadKey(int k, bool down) {
+        if (k < 0 || k >= 12 || !keypadIsJoystick()) return false;
+        keypadDown[k] = down;
+        if (down) keypadUsed = true;
+        return true;
+    }
+    void releaseKeypad() {
+        for (bool& k : keypadDown) k = false;
+    }
+    static const char* joyModeName(JoyMode m) {
+        static const char* names[] = {"Auto", "Gamepad", "Numeric Keypad", "Mouse", "None"};
+        return names[m];
+    }
+
     bool warp = false;          // run as fast as possible
     bool fastDisk = true;
     double (*wallClock)() = nullptr;   // seconds; set by the frontend       // run at full speed while a drive motor is on
@@ -44,6 +78,46 @@ public:
     bool running = true;
     std::deque<uint16_t> typeQueue;   // 0x100 = pause one second
     uint64_t typePauseUntil = 0;
+
+    // Save states and rewind (savestate.cpp, rewind.cpp)
+    RewindHistory rewind;
+    std::string stateFolder;   // where the save-state slots go ("" = here)
+    std::string bootDisk;      // the disk the slots are named after
+
+    // The machine as bytes. withDisks: the disk images too (files); without,
+    // rewind passes the disks it kept in `drives`. A failed load changes nothing.
+    std::vector<uint8_t> saveState(bool withDisks);
+    bool loadState(const std::vector<uint8_t>& data, bool withDisks, std::string& err,
+                   const std::shared_ptr<const DiskII::Drive>* drives = nullptr);
+    bool saveStateFile(const std::string& path, std::string& err);
+    bool loadStateFile(const std::string& path, std::string& err);
+    static bool readStateInfo(const std::string& path, std::vector<uint16_t>& thumb, int64_t& savedAt);
+    // Slots 1-4, named after the boot disk
+    std::string slotName() const;
+    std::string slotPath(int slot) const;
+    bool saveSlot(int slot, std::string& err);
+    bool loadSlot(int slot, std::string& err);
+    bool slotInfo(int slot, std::vector<uint16_t>& thumb, int64_t& savedAt) const;
+    static std::string savedAtText(int64_t unixTime);   // "Today 3:05 PM"
+    // The screen at RewindHistory::THUMB_W x THUMB_H, RGB565
+    void makeThumb(std::vector<uint16_t>& out);
+
+    // Go back about `seconds` of Apple time
+    bool rewindSeconds(int seconds, std::string& err) {
+        int i = rewind.indexSecondsAgo(seconds);
+        if (i < 0) {
+            err = "nothing to rewind to yet";
+            return false;
+        }
+        return rewind.rewindTo(*this, (size_t)i, err);
+    }
+
+    // A disk put in drive 1: the save-state slots follow it if nothing was booted yet
+    bool insertDisk(int drive, const std::string& path, bool writeProtect = false) {
+        if (!disk.loadDisk(drive, path, writeProtect)) return false;
+        if (drive == 0 && bootDisk.empty()) bootDisk = path;
+        return true;
+    }
 
     Emulator() {
         mem.video = &video;
@@ -75,6 +149,7 @@ public:
     }
 
     void powerCycle() {
+        if (disk.drive(0).loaded) bootDisk = disk.drive(0).path;
         mem.powerOn();
         video.text = true;
         video.mixed = video.page2 = video.hires = false;
@@ -132,6 +207,7 @@ public:
                 typeQueue.pop_front();
             }
             for (int i = 0; i < 64 && cpu.totalCycles < target; i++) cpu.executeInstruction();
+            rewind.tick(*this);
         }
         disk.updateMotor();
     }
@@ -143,11 +219,26 @@ public:
     // Copy joystick and Apple-key state to the game port. With no joystick
     // the paddle inputs read like an empty port (timer runs to the maximum).
     void updateGamePort() {
-        bool js = joyConnected;
-        for (int i = 0; i < 4; i++) mem.paddle[i] = js ? joyPaddle[i] : 255;
-        mem.button[0] = appleKey[0] || (js && joyButton[0]);
-        mem.button[1] = appleKey[1] || (js && joyButton[1]);
-        mem.button[2] = js && joyButton[2];
+        bool pad = joyConnected && (joyMode == JOY_AUTO || joyMode == JOY_GAMEPAD);
+        bool kp = joyMode == JOY_KEYPAD || (joyMode == JOY_AUTO && !joyConnected && keypadUsed);
+        bool mouse = joyMode == JOY_MOUSE;
+        for (int i = 0; i < 4; i++) mem.paddle[i] = pad ? joyPaddle[i] : 255;
+        if (kp) {
+            const bool* d = keypadDown;
+            bool left = d[KP_1] || d[KP_4] || d[KP_7], right = d[KP_3] || d[KP_6] || d[KP_9];
+            bool up = d[KP_7] || d[KP_8] || d[KP_9], down = d[KP_1] || d[KP_2] || d[KP_3];
+            mem.paddle[0] = left == right ? 127 : (left ? 0 : 255);
+            mem.paddle[1] = up == down ? 127 : (up ? 0 : 255);
+            mem.paddle[2] = mem.paddle[3] = 127;
+        } else if (mouse) {
+            mem.paddle[0] = mousePaddle[0];
+            mem.paddle[1] = mousePaddle[1];
+            mem.paddle[2] = mem.paddle[3] = 127;
+        }
+        mem.button[0] = appleKey[0] || (pad && joyButton[0]) || (kp && keypadDown[KP_0]) || (mouse && mouseButton[0]);
+        mem.button[1] = appleKey[1] || (pad && joyButton[1]) || (kp && (keypadDown[KP_DOT] || keypadDown[KP_ENTER])) ||
+                        (mouse && mouseButton[1]);
+        mem.button[2] = pad && joyButton[2];
     }
 
     // Advance emulation by wall-clock time elapsed (seconds).
@@ -197,7 +288,9 @@ public:
             }
             if (disk.isMotorOn() && disk.currentDrive() == d) s += " [T" + std::to_string(disk.currentTrack(d)) + "]";
         }
-        if (joyConnected) s += "  |  Joystick";
+        if (joyMode == JOY_MOUSE) s += "  |  Mouse joystick";
+        else if (joyConnected && joyMode != JOY_NONE && joyMode != JOY_KEYPAD) s += "  |  Joystick";
+        else if (keypadIsJoystick() && (keypadUsed || joyMode == JOY_KEYPAD)) s += "  |  Keypad joystick";
         if (warp) s += "  |  WARP";
         return s;
     }

@@ -39,9 +39,12 @@ Menus and keys
 
 Press F10 (or move the mouse and click, or right-click) for the menu bar:
 
-    File      Insert Disk 1 / 2..., Eject, Save Screenshot, Exit
-    Machine   Reset, Power Cycle, Warp Speed, Fast Disk Access,
+    File      Insert Disk 1 / 2..., Eject, Save State..., Load State...,
+              Save Screenshot, Exit
+    Machine   Reset, Power Cycle, Rewind..., Back 5 Seconds,
+              Keep Rewind History, Warp Speed, Fast Disk Access,
               Caps Lock, Sound
+    Input     Auto Joystick, Gamepad, Numeric Keypad, Mouse, No Joystick
     Video     Color / Green / Amber / White monitor, Scanlines
     Help      Keys, About
 
@@ -49,18 +52,25 @@ Use the arrow keys and Enter (or the mouse); Esc closes. The Apple is
 paused while a menu or dialog is open. Shortcuts:
 
     F1          keys
+    F2          save state (four slots); Shift+F2 load state
     F3 / F4     insert disk in drive 1 / 2 (Del in the list ejects)
     F5          colour / green / amber / white monitor
     F6          scanlines
+    F7          rewind: pick a point to go back to; Shift+F7 back 5 s
     F8          warp speed
     F9          sound on/off
     F10         menus
     F12         reset (Ctrl-Reset);  Ctrl+F12 power cycle
     Alt         Left = Open Apple, Right = Closed Apple
+    Keypad      without a gameport joystick: 1-9 the stick, 0 and . the
+                buttons (Input menu: keypad, mouse or none)
     Caps Lock   Apple caps lock (on at start)
     Ctrl+Q      exit
 
 Screenshots (File > Save Screenshot) are saved as SNAP0000.BMP, ...
+Save states go in the STATES folder, named after the disk the Apple was
+started with (KARATEKA.ST1 to .ST4). Rewind keeps up to 8 MB of history
+here (about three minutes).
 
 The emulator runs at full speed while a drive motor is on, so disks load
 quickly.

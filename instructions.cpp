@@ -1,7 +1,8 @@
 #include "cpu.h"
 #include "memory.h"
+#include "savestate.h"
 
-// NMOS 6502 base cycle counts (undocumented opcodes treated as NOPs)
+// NMOS 6502 base cycle counts (including the undocumented opcodes)
 const uint8_t CPU6502::instructionCycles[256] = {
     7, 6, 2, 8, 3, 3, 5, 5, 3, 2, 2, 2, 4, 4, 6, 6,
     2, 5, 2, 8, 4, 4, 6, 6, 2, 4, 2, 7, 4, 4, 7, 7,
@@ -50,6 +51,9 @@ static bool pagePenalty(uint8_t op, bool cmos) {
         return true;
     case 0x3C: case 0x1E: case 0x3E: case 0x5E: case 0x7E:
         return cmos;
+    // NMOS undocumented: LAX (zp),Y / abs,Y, LAS, NOP abs,X
+    case 0xB3: case 0xBF: case 0xBB: case 0x1C: case 0x5C: case 0x7C: case 0xDC: case 0xFC:
+        return !cmos;
     default:
         return false;
     }
@@ -370,17 +374,182 @@ int CPU6502::executeInstruction() {
     case 0xBA: regX = regSP; updateZN(regX); break; case 0x8A: regA = regX; updateZN(regA); break;
     case 0x9A: regSP = regX; break; case 0x98: regA = regY; updateZN(regA); break;
 
-    // NMOS undocumented NOPs: skip their operand bytes so the PC stays aligned
-    case 0x04: case 0x44: case 0x64: case 0x14: case 0x34: case 0x54: case 0x74:
-    case 0xD4: case 0xF4: case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2:
-        regPC += 1; break;
-    case 0x0C: case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC:
-        regPC += 2; break;
-    default: break;
+    default:
+        // The NMOS 6502's undocumented opcodes (II, II+ and unenhanced //e;
+        // the 65C02 ones are handled above). Some games and copy protection
+        // use them.
+        if (!is65C02) undocumented(opcode);
+        break;
     }
 
     if (pageCrossed && pagePenalty(opcode, is65C02)) cycles++;
     cycles += extraCycles;
     totalCycles += cycles;
     return cycles;
+}
+
+// ---------------------------------------------------------------------------
+// NMOS undocumented opcodes. The stable ones combine two documented
+// instructions (SLO = ASL + ORA and so on); the few unstable ones (XAA,
+// LXA, SHA, SHX, SHY, TAS) do what they do on most chips. JAM stops the CPU
+// until a reset, as on the real one.
+
+uint16_t CPU6502::undocAddress(uint8_t op) {
+    switch (op & 0x1F) {
+    case 0x03: return addrIndirectX();
+    case 0x07: return addrZeroPage();
+    case 0x0F: return addrAbsolute();
+    case 0x13: return addrIndirectY();
+    case 0x17: return (op & 0xC0) == 0x80 ? addrZeroPageY() : addrZeroPageX();   // SAX/LAX zp,Y
+    case 0x1B: return addrAbsoluteY();
+    case 0x1F: return (op & 0xC0) == 0x80 ? addrAbsoluteY() : addrAbsoluteX();   // SHA/LAX abs,Y
+    }
+    return 0;
+}
+
+void CPU6502::undocumented(uint8_t op) {
+    // ASL/ROL/LSR/ROR/DEC/INC + ORA/AND/EOR/ADC/CMP/SBC on xxxxxx11 opcodes
+    if ((op & 0x03) == 0x03 && (op & 0x1F) != 0x0B) {
+        int group = op >> 5;
+        if (group == 4) {   // $83-$9F: SAX, and SHA/TAS's relatives
+            if (op == 0x93 || op == 0x9F) {   // SHA: A & X & (high byte + 1)
+                uint16_t a = undocAddress(op);
+                writeByte(a, regA & regX & (uint8_t)((a >> 8) + 1));
+            } else if (op == 0x9B) {          // TAS
+                uint16_t a = addrAbsoluteY();
+                regSP = regA & regX;
+                writeByte(a, regSP & (uint8_t)((a >> 8) + 1));
+            } else {                          // SAX
+                writeByte(undocAddress(op), regA & regX);
+            }
+            return;
+        }
+        if (group == 5) {   // LAX, and LAS
+            if (op == 0xBB) {
+                uint8_t v = readByte(addrAbsoluteY()) & regSP;
+                regA = regX = regSP = v;
+                updateZN(v);
+            } else {
+                regA = regX = readByte(undocAddress(op));
+                updateZN(regA);
+            }
+            return;
+        }
+        uint16_t a = undocAddress(op);
+        uint8_t v = readByte(a);
+        writeByte(a, v);   // read-modify-write: the old value is written back first
+        switch (group) {
+        case 0: setFlag(FLAG_CARRY, v & 0x80); v <<= 1; writeByte(a, v); regA |= v; updateZN(regA); break;   // SLO
+        case 1: {   // RLA
+            bool c = getFlag(FLAG_CARRY);
+            setFlag(FLAG_CARRY, v & 0x80);
+            v = (uint8_t)((v << 1) | (c ? 1 : 0));
+            writeByte(a, v);
+            regA &= v;
+            updateZN(regA);
+            break;
+        }
+        case 2: setFlag(FLAG_CARRY, v & 0x01); v >>= 1; writeByte(a, v); regA ^= v; updateZN(regA); break;    // SRE
+        case 3: {   // RRA
+            bool c = getFlag(FLAG_CARRY);
+            setFlag(FLAG_CARRY, v & 0x01);
+            v = (uint8_t)((v >> 1) | (c ? 0x80 : 0));
+            writeByte(a, v);
+            doADC(v);
+            break;
+        }
+        case 6: v--; writeByte(a, v); setFlag(FLAG_CARRY, regA >= v); updateZN((uint8_t)(regA - v)); break;  // DCP
+        case 7: v++; writeByte(a, v); doSBC(v); break;                                                       // ISC
+        }
+        return;
+    }
+
+    switch (op) {
+    case 0x0B: case 0x2B:   // ANC
+        regA &= readByte(addrImmediate());
+        updateZN(regA);
+        setFlag(FLAG_CARRY, regA & 0x80);
+        break;
+    case 0x4B:              // ALR
+        regA &= readByte(addrImmediate());
+        setFlag(FLAG_CARRY, regA & 0x01);
+        regA >>= 1;
+        updateZN(regA);
+        break;
+    case 0x6B: {            // ARR
+        uint8_t t = regA & readByte(addrImmediate());
+        bool c = getFlag(FLAG_CARRY);
+        uint8_t r = (uint8_t)((t >> 1) | (c ? 0x80 : 0));
+        updateZN(r);
+        if (!getFlag(FLAG_DECIMAL)) {
+            setFlag(FLAG_CARRY, r & 0x40);
+            setFlag(FLAG_OVERFLOW, ((r >> 6) ^ (r >> 5)) & 1);
+        } else {
+            setFlag(FLAG_OVERFLOW, (t ^ r) & 0x40);
+            if ((t & 0x0F) + (t & 0x01) > 5) r = (uint8_t)((r & 0xF0) | ((r + 6) & 0x0F));
+            bool carry = (t & 0xF0) + (t & 0x10) > 0x50;
+            if (carry) r = (uint8_t)(r + 0x60);
+            setFlag(FLAG_CARRY, carry);
+        }
+        regA = r;
+        break;
+    }
+    case 0x8B:              // XAA (unstable): (A | $EE) & X & imm
+        regA = (uint8_t)((regA | 0xEE) & regX & readByte(addrImmediate()));
+        updateZN(regA);
+        break;
+    case 0xAB:              // LXA (unstable): A = X = (A | $EE) & imm
+        regA = regX = (uint8_t)((regA | 0xEE) & readByte(addrImmediate()));
+        updateZN(regA);
+        break;
+    case 0xCB: {            // SBX: X = (A & X) - imm, flags like CMP
+        uint8_t v = readByte(addrImmediate());
+        uint8_t ax = regA & regX;
+        setFlag(FLAG_CARRY, ax >= v);
+        regX = (uint8_t)(ax - v);
+        updateZN(regX);
+        break;
+    }
+    case 0xEB: SBC(addrImmediate()); break;   // same as $E9
+    case 0x9C: {            // SHY abs,X
+        uint16_t a = addrAbsoluteX();
+        writeByte(a, regY & (uint8_t)((a >> 8) + 1));
+        break;
+    }
+    case 0x9E: {            // SHX abs,Y
+        uint16_t a = addrAbsoluteY();
+        writeByte(a, regX & (uint8_t)((a >> 8) + 1));
+        break;
+    }
+    // NOPs: they still read their operand (an I/O address can notice)
+    case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA: break;
+    case 0x80: case 0x82: case 0x89: case 0xC2: case 0xE2: regPC++; break;
+    case 0x04: case 0x44: case 0x64: readByte(addrZeroPage()); break;
+    case 0x14: case 0x34: case 0x54: case 0x74: case 0xD4: case 0xF4: readByte(addrZeroPageX()); break;
+    case 0x0C: readByte(addrAbsolute()); break;
+    case 0x1C: case 0x3C: case 0x5C: case 0x7C: case 0xDC: case 0xFC: readByte(addrAbsoluteX()); break;
+    // JAM: the CPU stops (it runs the same opcode forever) until a reset
+    case 0x02: case 0x12: case 0x22: case 0x32: case 0x42: case 0x52:
+    case 0x62: case 0x72: case 0x92: case 0xB2: case 0xD2: case 0xF2:
+        regPC--;
+        break;
+    default: break;
+    }
+}
+
+void CPU6502::saveState(StateWriter& w) const {
+    w.u8(regA); w.u8(regX); w.u8(regY); w.u8(regSP); w.u8(regP);
+    w.u16(regPC);
+    w.u64(totalCycles);
+    w.b(irqRequested);
+    w.b(nmiRequested);
+}
+
+bool CPU6502::loadState(StateReader& r) {
+    regA = r.u8(); regX = r.u8(); regY = r.u8(); regSP = r.u8(); regP = r.u8();
+    regPC = r.u16();
+    totalCycles = r.u64();
+    irqRequested = r.b();
+    nmiRequested = r.b();
+    return r.ok;
 }

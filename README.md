@@ -11,19 +11,29 @@ support, color graphics and sound.
 - **Machines**: Apple ][ / ][+ (12K ROM) and Apple //e / enhanced //e (16K ROM)
   - 128K //e memory: aux RAM, 80STORE/RAMRD/RAMWRT/ALTZP, internal $Cx ROM,
     language card (so Integer BASIC, ProDOS, etc. load)
-- **Video**: 40- and 80-column text (inverse/flashing, lower case), lo-res,
+- **Video**: 40- and 80-column text (inverse/flashing, lower case, MouseText
+  on the enhanced //e), lo-res,
   hi-res with NTSC-style artifact color, double lo-res, double hi-res, mixed
   mode, page 2. Color, green, amber or white monitor, optional scanlines.
 - **Disk II** (slot 6, two drives): `.dsk`/`.do` (DOS 3.3 order), `.po`
   (ProDOS order), `.nib`, and `.woz` (WOZ 1 and 2). WOZ disks are emulated
   bit by bit in real time, so copy-protected originals boot (tested with
   the woz-a-day Prince of Persia). Reads and **writes** — changes are saved back to the
-  image file when the drive motor stops, on eject and on exit. Read-only files
+  image file when the drive motor stops, on eject and on exit. If a program
+  writes sectors a `.dsk`/`.po` file can't hold (its own format), you're
+  told which tracks, and the file keeps what was there before. Read-only files
   (or `-wp`) are write-protected. Boots DOS 3.3 and ProDOS.
+- **Save states and rewind**: four save-state slots per disk, each shown
+  with a picture of the screen and when it was saved (F2 / Shift+F2), and
+  rewind: the last five minutes are kept, a point a second, and F7 shows
+  them to pick one to go back to (Shift+F7: back five seconds). A state
+  holds the disks too, so a game that writes to its disk goes back with it.
 - **Sound**: speaker emulation through PulseAudio/PipeWire.
 - **Input**: full keyboard (arrows, Esc, Ctrl keys), Open/Closed Apple on
   Alt keys, USB/Bluetooth joysticks and gamepads (Linux `/dev/input/js*`,
-  hot-pluggable), paste text into the emulator.
+  hot-pluggable), paste text into the emulator. No gamepad? The numeric
+  keypad is the joystick (1-9 directions, 0 and . the buttons), or pick the
+  mouse in the Input menu.
 - **Frontends**: GTK window with menus, a text-only ncurses mode, a
   headless mode for scripting/tests, and an SDL3 frontend that also runs on
   **MS-DOS** (see [msdos/README.md](msdos/README.md)).
@@ -85,6 +95,9 @@ later (F3) and type `PR#6` to boot it.
 | `-warp` | Run unthrottled |
 | `-headless SECONDS` | Run without a display for SECONDS of emulated time, then print the text screen |
 | `-screenshot FILE` | With `-headless`, also save the screen as PNG |
+| `-state FILE` | Start from a save state |
+| `-joystick MODE` | `auto` (a gamepad, else the numeric keypad), `gamepad`, `keypad`, `mouse` or `none` |
+| `-savestate FILE` | With `-headless`, save the state at the end |
 | `-debug` | Write `debug.log` |
 
 Typed and pasted text is fed in only while the program is waiting for a key,
@@ -103,9 +116,11 @@ so it isn't lost during boot or disk access.
 
 | Key | Action |
 |---|---|
+| F2 / Shift+F2 | Save state / load state (four slots) |
 | F3 / F4 | Insert disk in drive 1 / 2 |
 | F5 | Cycle color / green / amber / white monitor |
 | F6 | Toggle scanlines |
+| F7 / Shift+F7 | Rewind (pick a point to go back to) / back 5 seconds |
 | F8 | Toggle warp speed |
 | F9 | Mute |
 | F12 | Reset (Ctrl-Reset) |
@@ -113,10 +128,24 @@ so it isn't lost during boot or disk access.
 | Shift+Insert | Paste text |
 | Left Alt / Right Alt | Open Apple / Closed Apple (joystick buttons 0 / 1) |
 | Joystick / gamepad | Apple joystick: first two axes, buttons 1-3 |
+| Keypad 1-9, 0, . | Apple joystick when no gamepad is plugged in: directions (5 centres), buttons 0 and 1 |
 | Caps Lock | Toggle the Apple's caps lock (on by default) |
 | Ctrl+Q | Quit |
 
 Ctrl+C sends Ctrl-C to the Apple (breaks a running BASIC program).
+
+Save states go in `~/.local/share/appleiie/states` (Linux),
+`%APPDATA%\appleiie\states` (Windows) or `STATES` (MS-DOS), named after
+the disk that was in drive 1 when the Apple was started: `Karateka.st1` to
+`.st4`. They need the same ROM they were made with. Loading one can be
+undone with rewind.
+
+The Input menu picks what the Apple's joystick is: Auto (a gamepad if one
+is plugged in, otherwise the numeric keypad once you use it; until then the
+game port reads as empty, so games that look for a joystick don't find
+one), the gamepad, the numeric keypad, the mouse (the pointer's place over
+the picture is the stick, the buttons are the buttons; F10 opens the menus)
+or none.
 
 By default, the emulator runs at full speed while a drive motor is on. You
 can turn this off under Machine → Fast Disk Access.
@@ -128,6 +157,8 @@ can turn this off under Machine → Fast Disk Access.
 - `ppu.h/.cpp` — video renderer and keyboard
 - `disk.h/.cpp` — Disk II controller, nibblizing and image saving
 - `speaker.h/.cpp` — speaker sound
+- `savestate.h/.cpp` — save states (the machine as bytes, files, slots)
+- `rewind.h/.cpp` — rewind history
 - `joystick.h/.cpp` — host joystick input
 - `emulator.h` — the whole machine, shared by the frontends
 - `main.cpp` — GTK / ncurses / headless frontends
@@ -152,4 +183,3 @@ licence: SDL3 (zlib, `msdos/SDL3/LICENSE.txt`), CWSDPMI
   approximated to half tracks
 - No 13-sector (DOS 3.2) disks
 - No other peripheral cards (Mockingboard, mouse, printer, serial, clock)
-- MouseText characters are shown as inverse letters

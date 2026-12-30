@@ -41,6 +41,9 @@ static GtkWidget* g_drawing = nullptr;
 static std::set<guint16> g_keysHeld;
 static std::chrono::steady_clock::time_point g_lastTick;
 static std::string g_lastTitle;
+static bool g_paused = false;       // a save-state or rewind dialog is open
+static std::string g_notice;        // shown in the title bar for a moment
+static std::chrono::steady_clock::time_point g_noticeUntil;
 static double g_imgX = 0, g_imgY = 0, g_imgW = 1, g_imgH = 1;
 
 static gboolean on_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
@@ -75,13 +78,22 @@ static gboolean on_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
     return FALSE;
 }
 
+static void notice(const std::string& s) {
+    g_notice = s;
+    g_noticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+}
+
 static void update_title() {
     std::string t = g_emu->statusText();
+    if (!g_notice.empty() && std::chrono::steady_clock::now() < g_noticeUntil) t = g_notice + "  |  " + t;
     if (t != g_lastTitle) {
         gtk_window_set_title(GTK_WINDOW(g_window), t.c_str());
         g_lastTitle = t;
     }
 }
+
+static void show_error(const std::string& title, const std::string& text);
+static void end_dialog();
 
 static gboolean cpu_tick(gpointer) {
     Emulator& e = *g_emu;
@@ -90,7 +102,21 @@ static gboolean cpu_tick(gpointer) {
     double elapsed = std::chrono::duration<double>(now - g_lastTick).count();
     g_lastTick = now;
     pollJoystick(e);
-    e.advance(elapsed, 0.008);  // in warp, spend at most ~8 ms per tick
+    if (!g_paused) e.advance(elapsed, 0.008);  // in warp, spend at most ~8 ms per tick
+    if (!g_paused) {
+        std::string w = e.disk.takeWarning();
+        if (!w.empty()) {
+            // (shown from the main loop, not from inside this tick)
+            g_idle_add(+[](gpointer p) -> gboolean {
+                std::string* msg = (std::string*)p;
+                g_paused = true;
+                show_error("Disk not fully saved", *msg);
+                delete msg;
+                end_dialog();
+                return FALSE;
+            }, new std::string(w));
+        }
+    }
     gtk_widget_queue_draw(g_drawing);
     update_title();
     return TRUE;
@@ -112,7 +138,7 @@ static void insert_disk_dialog(int drive) {
 
     if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
         char* fn = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
-        if (!g_emu->disk.loadDisk(drive, fn)) {
+        if (!g_emu->insertDisk(drive, fn)) {
             GtkWidget* m = gtk_message_dialog_new(GTK_WINDOW(g_window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR,
                                                   GTK_BUTTONS_OK, "Could not load disk image:\n%s", fn);
             gtk_dialog_run(GTK_DIALOG(m));
@@ -152,6 +178,196 @@ static void paste_clipboard() {
     }
 }
 
+// ---- save states and rewind
+
+static void show_error(const std::string& title, const std::string& text) {
+    GtkWidget* m = gtk_message_dialog_new(GTK_WINDOW(g_window), GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR, GTK_BUTTONS_OK,
+                                          "%s", title.c_str());
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(m), "%s", text.c_str());
+    gtk_dialog_run(GTK_DIALOG(m));
+    gtk_widget_destroy(m);
+}
+
+// A rewind / save-state picture (RGB565) at w x h
+static GdkPixbuf* thumb_pixbuf(const std::vector<uint16_t>& t, int w, int h) {
+    const int TW = RewindHistory::THUMB_W, TH = RewindHistory::THUMB_H;
+    GdkPixbuf* pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, TW, TH);
+    int stride = gdk_pixbuf_get_rowstride(pb);
+    guchar* px = gdk_pixbuf_get_pixels(pb);
+    for (int y = 0; y < TH; y++)
+        for (int x = 0; x < TW; x++) {
+            uint16_t c = (int)t.size() >= TW * TH ? t[y * TW + x] : 0;
+            guchar* p = px + y * stride + x * 3;
+            int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+            p[0] = (guchar)(r << 3 | r >> 2);
+            p[1] = (guchar)(g << 2 | g >> 4);
+            p[2] = (guchar)(b << 3 | b >> 2);
+        }
+    GdkPixbuf* scaled = gdk_pixbuf_scale_simple(pb, w, h, GDK_INTERP_NEAREST);
+    g_object_unref(pb);
+    return scaled;
+}
+
+static void end_dialog() {
+    g_paused = false;
+    g_keysHeld.clear();
+    g_emu->keyboard.setKeyHeld(false);
+    g_lastTick = std::chrono::steady_clock::now();
+}
+
+// The four slots, each a button with its picture and when it was saved
+static void state_slots_dialog(bool save) {
+    Emulator& e = *g_emu;
+    g_paused = true;
+    std::string title = std::string(save ? "Save State" : "Load State") + " - " + e.slotName();
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(title.c_str(), GTK_WINDOW(g_window), GTK_DIALOG_MODAL,
+                                                 "_Cancel", GTK_RESPONSE_CANCEL, NULL);
+    GtkWidget* grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 8);
+    GtkWidget* first = nullptr;
+    int64_t newest = -1;
+    for (int i = 0; i < 4; i++) {
+        std::vector<uint16_t> thumb;
+        int64_t when = 0;
+        bool used = e.slotInfo(i + 1, thumb, when);
+        GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+        GtkWidget* img;
+        if (used) {
+            GdkPixbuf* pb = thumb_pixbuf(thumb, 210, 144);
+            img = gtk_image_new_from_pixbuf(pb);
+            g_object_unref(pb);
+        } else {
+            img = gtk_label_new("Empty");
+            gtk_widget_set_size_request(img, 210, 144);
+        }
+        gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
+        std::string label = "Slot " + std::to_string(i + 1) + (used ? "  -  " + Emulator::savedAtText(when) : "");
+        gtk_box_pack_start(GTK_BOX(box), gtk_label_new(label.c_str()), FALSE, FALSE, 0);
+        GtkWidget* button = gtk_button_new();
+        gtk_container_add(GTK_CONTAINER(button), box);
+        gtk_widget_set_sensitive(button, save || used);
+        g_object_set_data(G_OBJECT(button), "slot", GINT_TO_POINTER(i + 1));
+        g_signal_connect(button, "clicked", G_CALLBACK(+[](GtkButton* b, gpointer d) {
+                             gtk_dialog_response(GTK_DIALOG(d), GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "slot")));
+                         }), dlg);
+        gtk_grid_attach(GTK_GRID(grid), button, i & 1, i >> 1, 1, 1);
+        // Loading starts on the newest; saving on the first empty slot
+        if (save ? (!used && !first) : (used && when > newest)) {
+            first = button;
+            if (used) newest = when;
+        }
+    }
+    gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dlg))), grid, TRUE, TRUE, 0);
+    gtk_widget_show_all(dlg);
+    if (first) gtk_widget_grab_focus(first);
+    int slot = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    if (slot >= 1 && slot <= 4) {
+        std::string err;
+        if (save ? e.saveSlot(slot, err) : e.loadSlot(slot, err))
+            notice(std::string(save ? "Saved to slot " : "Loaded slot ") + std::to_string(slot));
+        else
+            show_error(std::string(save ? "Couldn't save to slot " : "Couldn't load slot ") + std::to_string(slot), err);
+    }
+    end_dialog();
+}
+
+static std::string age_text(int secs) {
+    if (secs <= 0) return "Now";
+    char b[32];
+    if (secs < 60) snprintf(b, sizeof(b), "%d second%s ago", secs, secs == 1 ? "" : "s");
+    else snprintf(b, sizeof(b), "%d:%02d ago", secs / 60, secs % 60);
+    return b;
+}
+
+static std::string back_text(int secs) {
+    char b[32];
+    if (secs < 60) snprintf(b, sizeof(b), "Back %d second%s", secs, secs == 1 ? "" : "s");
+    else snprintf(b, sizeof(b), "Back %d:%02d", secs / 60, secs % 60);
+    return b;
+}
+
+struct RewindUi {
+    GtkWidget* image;
+    GtkWidget* label;
+    std::vector<uint16_t> now;
+};
+
+static void rewind_show(GtkRange* range, gpointer data) {
+    RewindUi* ui = (RewindUi*)data;
+    const RewindHistory& r = g_emu->rewind;
+    int i = (int)gtk_range_get_value(range);
+    bool isNow = i >= (int)r.count();
+    GdkPixbuf* pb = thumb_pixbuf(isNow ? ui->now : r.at(i).thumb, 420, 288);
+    gtk_image_set_from_pixbuf(GTK_IMAGE(ui->image), pb);
+    g_object_unref(pb);
+    gtk_label_set_text(GTK_LABEL(ui->label), age_text(isNow ? 0 : r.ageSeconds(i)).c_str());
+}
+
+// Pick a point to go back to: a picture, how long ago, and a slider
+static void rewind_dialog() {
+    Emulator& e = *g_emu;
+    if (e.rewind.count() == 0) {
+        notice(e.rewind.enabled ? "Nothing to rewind to yet" : "Rewind history is off (Machine menu)");
+        return;
+    }
+    g_paused = true;
+    RewindUi ui;
+    e.makeThumb(ui.now);
+    GtkWidget* dlg = gtk_dialog_new_with_buttons("Rewind", GTK_WINDOW(g_window), GTK_DIALOG_MODAL, "_Cancel",
+                                                 GTK_RESPONSE_CANCEL, "_Go Back", GTK_RESPONSE_OK, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 8);
+    ui.image = gtk_image_new();
+    ui.label = gtk_label_new("");
+    int n = (int)e.rewind.count();
+    GtkWidget* scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, n, 1);
+    gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
+    gtk_range_set_increments(GTK_RANGE(scale), 1, 10);
+    gtk_range_set_value(GTK_RANGE(scale), n);
+    gtk_widget_set_size_request(scale, 420, -1);
+    g_signal_connect(scale, "value-changed", G_CALLBACK(rewind_show), &ui);
+    gtk_box_pack_start(GTK_BOX(box), ui.image, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), ui.label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), scale, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), gtk_label_new("Left/Right: a second   Page Up/Down: ten   Enter: go back"),
+                       FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(gtk_dialog_get_content_area(GTK_DIALOG(dlg))), box, TRUE, TRUE, 0);
+    // Enter on the slider goes back there
+    g_signal_connect(dlg, "key-press-event", G_CALLBACK(+[](GtkWidget* d, GdkEventKey* k, gpointer) -> gboolean {
+                         if (k->keyval == GDK_KEY_Return || k->keyval == GDK_KEY_KP_Enter) {
+                             gtk_dialog_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+                             return TRUE;
+                         }
+                         return FALSE;
+                     }), nullptr);
+    rewind_show(GTK_RANGE(scale), &ui);
+    gtk_widget_show_all(dlg);
+    gtk_widget_grab_focus(scale);
+    int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    int i = (int)gtk_range_get_value(GTK_RANGE(scale));
+    gtk_widget_destroy(dlg);
+    if (resp == GTK_RESPONSE_OK && i < n) {
+        int age = e.rewind.ageSeconds(i);
+        std::string err;
+        if (e.rewind.rewindTo(e, (size_t)i, err)) notice(back_text(age));
+        else show_error("Couldn't rewind", err);
+    }
+    end_dialog();
+}
+
+static void back_seconds(int seconds) {
+    Emulator& e = *g_emu;
+    int i = e.rewind.indexSecondsAgo(seconds);
+    std::string err = e.rewind.enabled ? "nothing to rewind to yet" : "rewind history is off";
+    int age = i >= 0 ? e.rewind.ageSeconds(i) : 0;
+    if (i >= 0 && e.rewind.rewindTo(e, (size_t)i, err)) notice(back_text(age));
+    else notice("Rewind: " + err);
+}
+
 static void quit_app() {
     g_emu->running = false;
     gtk_main_quit();
@@ -162,13 +378,38 @@ static void cycle_display() {
     v.displayType = (AppleIIVideo::DisplayType)((v.displayType + 1) % 4);
 }
 
+// The numeric keypad as a joystick (Emulator::KP_...), with Num Lock on or off; or -1
+static int keypad_for(guint kv) {
+    switch (kv) {
+    case GDK_KEY_KP_0: case GDK_KEY_KP_Insert: return Emulator::KP_0;
+    case GDK_KEY_KP_1: case GDK_KEY_KP_End: return Emulator::KP_1;
+    case GDK_KEY_KP_2: case GDK_KEY_KP_Down: return Emulator::KP_2;
+    case GDK_KEY_KP_3: case GDK_KEY_KP_Page_Down: return Emulator::KP_3;
+    case GDK_KEY_KP_4: case GDK_KEY_KP_Left: return Emulator::KP_4;
+    case GDK_KEY_KP_5: case GDK_KEY_KP_Begin: return Emulator::KP_5;
+    case GDK_KEY_KP_6: case GDK_KEY_KP_Right: return Emulator::KP_6;
+    case GDK_KEY_KP_7: case GDK_KEY_KP_Home: return Emulator::KP_7;
+    case GDK_KEY_KP_8: case GDK_KEY_KP_Up: return Emulator::KP_8;
+    case GDK_KEY_KP_9: case GDK_KEY_KP_Page_Up: return Emulator::KP_9;
+    case GDK_KEY_KP_Decimal: case GDK_KEY_KP_Delete: return Emulator::KP_DOT;
+    case GDK_KEY_KP_Enter: return Emulator::KP_ENTER;
+    default: return -1;
+    }
+}
+
 static gboolean on_key_press(GtkWidget*, GdkEventKey* ev, gpointer) {
     Emulator& e = *g_emu;
     guint kv = ev->keyval;
     bool ctrl = ev->state & GDK_CONTROL_MASK;
     bool shift = ev->state & GDK_SHIFT_MASK;
+    if (e.keypadKey(keypad_for(kv), true)) return TRUE;
 
     switch (kv) {
+    case GDK_KEY_F2: state_slots_dialog(!shift); return TRUE;
+    case GDK_KEY_F7:
+        if (shift) back_seconds(5);
+        else rewind_dialog();
+        return TRUE;
     case GDK_KEY_F3: insert_disk_dialog(0); return TRUE;
     case GDK_KEY_F4: insert_disk_dialog(1); return TRUE;
     case GDK_KEY_F5: cycle_display(); return TRUE;
@@ -219,6 +460,11 @@ static gboolean on_key_press(GtkWidget*, GdkEventKey* ev, gpointer) {
 
 static gboolean on_key_release(GtkWidget*, GdkEventKey* ev, gpointer) {
     Emulator& e = *g_emu;
+    int kp = keypad_for(ev->keyval);
+    if (kp >= 0 && e.keypadDown[kp]) {
+        e.keypadDown[kp] = false;
+        return TRUE;
+    }
     switch (ev->keyval) {
     case GDK_KEY_Alt_L: case GDK_KEY_Meta_L: case GDK_KEY_Super_L:
         e.appleKey[0] = false; return TRUE;
@@ -231,15 +477,45 @@ static gboolean on_key_release(GtkWidget*, GdkEventKey* ev, gpointer) {
 }
 
 static gboolean on_focus_out(GtkWidget*, GdkEvent*, gpointer) {
+    g_emu->releaseKeypad();
+    g_emu->mouseButton[0] = g_emu->mouseButton[1] = false;
     g_keysHeld.clear();
     g_emu->keyboard.setKeyHeld(false);
     g_emu->appleKey[0] = g_emu->appleKey[1] = false;
     return FALSE;
 }
 
-static gboolean on_click(GtkWidget* w, GdkEventButton*, gpointer) {
+// Mouse joystick: where the pointer is over the picture is where the stick is
+static void mouse_joystick(double x, double y) {
+    Emulator& e = *g_emu;
+    e.mousePaddle[0] = (uint8_t)std::max(0.0, std::min(255.0, (x - g_imgX) * 255 / g_imgW));
+    e.mousePaddle[1] = (uint8_t)std::max(0.0, std::min(255.0, (y - g_imgY) * 255 / g_imgH));
+}
+
+static gboolean on_click(GtkWidget* w, GdkEventButton* ev, gpointer) {
     gtk_widget_grab_focus(w);
+    if (g_emu->mouseIsJoystick() && ev->type == GDK_BUTTON_PRESS && ev->button <= 3) {
+        mouse_joystick(ev->x, ev->y);
+        g_emu->mouseButton[ev->button == 1 ? 0 : 1] = true;
+    }
     return TRUE;
+}
+
+static gboolean on_unclick(GtkWidget*, GdkEventButton* ev, gpointer) {
+    if (ev->button <= 3) g_emu->mouseButton[ev->button == 1 ? 0 : 1] = false;
+    return TRUE;
+}
+
+static gboolean on_motion(GtkWidget*, GdkEventMotion* ev, gpointer) {
+    if (g_emu->mouseIsJoystick()) mouse_joystick(ev->x, ev->y);
+    return TRUE;
+}
+
+static void set_joy_mode(GtkCheckMenuItem* item, gpointer mode) {
+    if (!gtk_check_menu_item_get_active(item)) return;
+    g_emu->joyMode = (Emulator::JoyMode)GPOINTER_TO_INT(mode);
+    g_emu->releaseKeypad();
+    g_emu->mouseButton[0] = g_emu->mouseButton[1] = false;
 }
 
 static GtkWidget* add_item(GtkWidget* menu, const char* label, GCallback cb, gpointer data = nullptr) {
@@ -275,6 +551,9 @@ static GtkWidget* build_menus() {
     add_item(file, "_Eject Disk 1", G_CALLBACK(+[](gpointer) { g_emu->disk.eject(0); }));
     add_item(file, "E_ject Disk 2", G_CALLBACK(+[](gpointer) { g_emu->disk.eject(1); }));
     gtk_menu_shell_append(GTK_MENU_SHELL(file), gtk_separator_menu_item_new());
+    add_item(file, "Sa_ve State...  (F2)", G_CALLBACK(+[](gpointer) { state_slots_dialog(true); }));
+    add_item(file, "_Load State...  (Shift+F2)", G_CALLBACK(+[](gpointer) { state_slots_dialog(false); }));
+    gtk_menu_shell_append(GTK_MENU_SHELL(file), gtk_separator_menu_item_new());
     add_item(file, "Save _Screenshot...", G_CALLBACK(+[](gpointer) { save_screenshot_dialog(); }));
     gtk_menu_shell_append(GTK_MENU_SHELL(file), gtk_separator_menu_item_new());
     add_item(file, "_Quit  (Ctrl+Q)", G_CALLBACK(+[](gpointer) { quit_app(); }));
@@ -286,10 +565,26 @@ static GtkWidget* build_menus() {
     add_item(machine, "_Reset / Ctrl-Reset  (F12)", G_CALLBACK(+[](gpointer) { g_emu->ctrlReset(); }));
     add_item(machine, "_Power Cycle  (Ctrl+F12)", G_CALLBACK(+[](gpointer) { g_emu->powerCycle(); }));
     gtk_menu_shell_append(GTK_MENU_SHELL(machine), gtk_separator_menu_item_new());
+    add_item(machine, "Re_wind...  (F7)", G_CALLBACK(+[](gpointer) { rewind_dialog(); }));
+    add_item(machine, "_Back 5 Seconds  (Shift+F7)", G_CALLBACK(+[](gpointer) { back_seconds(5); }));
+    add_check(machine, "_Keep Rewind History", &g_emu->rewind.enabled);
+    gtk_menu_shell_append(GTK_MENU_SHELL(machine), gtk_separator_menu_item_new());
     add_check(machine, "_Warp Speed  (F8)", &g_emu->warp);
     add_check(machine, "_Fast Disk Access", &g_emu->fastDisk);
     add_check(machine, "_Caps Lock", &g_emu->capsLock);
     add_check(machine, "_Mute  (F9)", &g_emu->speaker.muted);
+
+    GtkWidget* input = add_menu(bar, "_Input");
+    GSList* group = nullptr;
+    static const char* joyLabels[] = {"_Auto (gamepad, or the numeric keypad)", "_Gamepad", "_Numeric Keypad",
+                                      "_Mouse", "N_o Joystick"};
+    for (int m = 0; m <= Emulator::JOY_NONE; m++) {
+        GtkWidget* item = gtk_radio_menu_item_new_with_mnemonic(group, joyLabels[m]);
+        group = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(item));
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), g_emu->joyMode == m);
+        g_signal_connect(item, "toggled", G_CALLBACK(set_joy_mode), GINT_TO_POINTER(m));
+        gtk_menu_shell_append(GTK_MENU_SHELL(input), item);
+    }
 
     GtkWidget* view = add_menu(bar, "_View");
     add_item(view, "_Color Monitor", G_CALLBACK(+[](gpointer) { g_emu->video.displayType = AppleIIVideo::COLOR; }));
@@ -302,9 +597,11 @@ static GtkWidget* build_menus() {
     add_item(help, "_Keys", G_CALLBACK(+[](gpointer) {
         GtkWidget* m = gtk_message_dialog_new(
             GTK_WINDOW(g_window), GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_OK,
+            "F2         Save state (Shift+F2: load state)\n"
             "F3 / F4    Insert disk in drive 1 / 2\n"
             "F5         Cycle color / green / amber / white monitor\n"
             "F6         Toggle scanlines\n"
+            "F7         Rewind (Shift+F7: back 5 seconds)\n"
             "F8         Toggle warp speed\n"
             "F9         Mute\n"
             "F12        Reset (Ctrl-Reset)\n"
@@ -313,6 +610,8 @@ static GtkWidget* build_menus() {
             "Left Alt   Open Apple (joystick button 0)\n"
             "Right Alt  Closed Apple (joystick button 1)\n"
             "Joystick   Any Linux joystick/gamepad (/dev/input/js*)\n"
+            "Keypad     Without one: 1-9 joystick, 0 and . buttons\n"
+            "           (Input menu: keypad, mouse or none)\n"
             "Ctrl+Q     Quit");
         gtk_dialog_run(GTK_DIALOG(m));
         gtk_widget_destroy(m);
@@ -334,10 +633,12 @@ static void runGTK(int argc, char* argv[]) {
     g_drawing = gtk_drawing_area_new();
     gtk_widget_set_size_request(g_drawing, 560, 384);
     gtk_box_pack_start(GTK_BOX(box), g_drawing, TRUE, TRUE, 0);
-    gtk_widget_add_events(g_drawing, GDK_BUTTON_PRESS_MASK);
+    gtk_widget_add_events(g_drawing, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
 
     g_signal_connect(g_drawing, "draw", G_CALLBACK(on_draw), NULL);
     g_signal_connect(g_drawing, "button-press-event", G_CALLBACK(on_click), NULL);
+    g_signal_connect(g_drawing, "button-release-event", G_CALLBACK(on_unclick), NULL);
+    g_signal_connect(g_drawing, "motion-notify-event", G_CALLBACK(on_motion), NULL);
     g_signal_connect(g_window, "key-press-event", G_CALLBACK(on_key_press), NULL);
     g_signal_connect(g_window, "key-release-event", G_CALLBACK(on_key_release), NULL);
     g_signal_connect(g_window, "focus-out-event", G_CALLBACK(on_focus_out), NULL);
@@ -467,6 +768,14 @@ static bool writePNG(const std::string& path, const uint32_t* fb, int w, int h) 
 
 // ---------------------------------------------------------------------------
 
+// Save-state slots: $XDG_DATA_HOME/appleiie/states (~/.local/share/...)
+static std::string stateFolder() {
+    const char* xdg = getenv("XDG_DATA_HOME");
+    const char* home = getenv("HOME");
+    std::string base = xdg && *xdg ? xdg : (home && *home ? std::string(home) + "/.local/share" : std::string("."));
+    return base + "/appleiie/states";
+}
+
 static void usage(const char* prog) {
     std::cerr
         << "Usage: " << prog << " [options] <rom.bin> [disk1] [disk2]\n\n"
@@ -483,6 +792,10 @@ static void usage(const char* prog) {
         << "  -headless SECONDS    Run without a display for SECONDS of emulated\n"
         << "                       time, then print the text screen\n"
         << "  -screenshot FILE     With -headless, also save the screen as PNG\n"
+        << "  -state FILE          Start from a save state (.st1 ... .st4)\n"
+        << "  -joystick MODE       auto (gamepad, else the numeric keypad), gamepad,\n"
+        << "                       keypad, mouse or none\n"
+        << "  -savestate FILE      With -headless, save the state at the end\n"
         << "  -debug               Write debug.log\n\n"
         << "Examples:\n"
         << "  " << prog << " apple2e.rom dos33.dsk\n"
@@ -492,7 +805,7 @@ static void usage(const char* prog) {
 int main(int argc, char* argv[]) {
     bool useNcurses = false, writeProtect = false, mono = false, noSound = false, warp = false;
     double headless = -1;
-    std::string inputFile, typeText, screenshot, rom;
+    std::string inputFile, typeText, screenshot, rom, stateFile, saveStateFile, joyMode;
     std::vector<std::string> disks;
 
     for (int i = 1; i < argc; i++) {
@@ -513,6 +826,9 @@ int main(int argc, char* argv[]) {
         else if (a == "-warp") warp = true;
         else if (a == "-headless") headless = atof(next().c_str());
         else if (a == "-screenshot") screenshot = next();
+        else if (a == "-state") stateFile = next();
+        else if (a == "-joystick") joyMode = next();
+        else if (a == "-savestate") saveStateFile = next();
         else if (a == "-debug") debugLog.open("debug.log", std::ios::trunc);
         else if (a == "-h" || a == "-help" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] == '-') { std::cerr << "Unknown option " << a << "\n"; usage(argv[0]); return 1; }
@@ -529,12 +845,22 @@ int main(int argc, char* argv[]) {
     emu.wallClock = wallClockSeconds;
     if (!emu.loadROM(rom)) return 1;
     for (size_t d = 0; d < disks.size() && d < 2; d++) {
-        if (!emu.disk.loadDisk((int)d, disks[d], writeProtect))
+        if (!emu.insertDisk((int)d, disks[d], writeProtect))
             std::cerr << "Warning: could not load disk " << d + 1 << ": " << disks[d] << "\n";
     }
     if (mono) emu.video.displayType = AppleIIVideo::MONO_GREEN;
     emu.warp = warp;
+    static const char* joyNames[] = {"auto", "gamepad", "keypad", "mouse", "none"};
+    for (int m = 0; m <= Emulator::JOY_NONE; m++)
+        if (joyMode == joyNames[m]) emu.joyMode = (Emulator::JoyMode)m;
+    if (!joyMode.empty() && emu.joyMode == Emulator::JOY_AUTO && joyMode != "auto")
+        std::cerr << "Unknown -joystick " << joyMode << " (auto, gamepad, keypad, mouse or none)\n";
     emu.powerCycle();
+    emu.stateFolder = stateFolder();
+    if (!stateFile.empty()) {
+        std::string err;
+        if (!emu.loadStateFile(stateFile, err)) std::cerr << "Could not load " << stateFile << ": " << err << "\n";
+    }
 
     if (!inputFile.empty()) {
         std::ifstream in(inputFile);
@@ -545,6 +871,10 @@ int main(int argc, char* argv[]) {
 
     if (headless >= 0) {
         runHeadless(headless, screenshot);
+        if (!saveStateFile.empty()) {
+            std::string err;
+            if (!emu.saveStateFile(saveStateFile, err)) std::cerr << "Could not save " << saveStateFile << ": " << err << "\n";
+        }
     } else {
         if (!noSound && !emu.speaker.start())
             fprintf(stderr, "Audio unavailable; running without sound.\n");

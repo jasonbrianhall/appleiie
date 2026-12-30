@@ -119,6 +119,27 @@ static void checkMark(int x, int y, uint32_t c) {
             if (shape[r][k] == '1') pset(x + k, y + r, c);
 }
 
+// An RGB565 picture (tw x th) into a canvas rectangle, drawn at full
+// framebuffer resolution
+static void blitThumb(int x, int y, int w, int h, const std::vector<uint16_t>& pic, int tw, int th) {
+    if ((int)pic.size() < tw * th) {
+        fill(x, y, w, h, 0x000000);
+        return;
+    }
+    int x0 = x * S, y0 = y * S, dw = w * S, dh = h * S;
+    for (int py = 0; py < dh; py++) {
+        if (y0 + py < 0 || y0 + py >= FBH) continue;
+        const uint16_t* src = &pic[(size_t)(py * th / dh) * tw];
+        uint32_t* row = cv + (y0 + py) * FBW;
+        for (int px = 0; px < dw; px++) {
+            if (x0 + px < 0 || x0 + px >= FBW) continue;
+            uint16_t c = src[px * tw / dw];
+            uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+            row[x0 + px] = ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+        }
+    }
+}
+
 struct Button {
     int x = 0, y = 0, w = 0, h = 0;
     std::string label;
@@ -151,10 +172,19 @@ class MessageDialog : public GuiDialog {
 public:
     MessageDialog(Gui& g, const std::string& t, const std::string& body) : GuiDialog(g), title(t) {
         size_t p = 0;
+        const size_t maxChars = (Gui::W - 24) / CHAR_W;
         while (p <= body.size()) {
             size_t n = body.find('\n', p);
             if (n == std::string::npos) n = body.size();
-            lines.push_back(body.substr(p, n - p));
+            // Wrap long lines at spaces
+            std::string line = body.substr(p, n - p);
+            while (line.size() > maxChars) {
+                size_t cut = line.rfind(' ', maxChars);
+                if (cut == std::string::npos || cut == 0) cut = maxChars;
+                lines.push_back(line.substr(0, cut));
+                line = line.substr(cut + (line[cut] == ' ' ? 1 : 0));
+            }
+            lines.push_back(line);
             p = n + 1;
         }
         int tw = textWidth(title) + 16;
@@ -272,7 +302,7 @@ public:
             return Result::Keep;
         }
         std::string path = joinPath(dir, e.name);
-        if (gui.host.emu().disk.loadDisk(drive, path)) {
+        if (gui.host.emu().insertDisk(drive, path)) {
             gui.startDir = dir;
             gui.toast("Drive " + std::to_string(drive + 1) + ": " + e.name, SDL_GetTicks());
             return Result::Close;
@@ -383,11 +413,250 @@ private:
     Button bInsert, bEject, bCancel;
 };
 
+// ---------------------------------------------------------------- rewind
+
+static std::string ageText(int secs) {
+    if (secs <= 0) return "Just now";
+    char b[24];
+    if (secs < 60) snprintf(b, sizeof(b), "%ds ago", secs);
+    else snprintf(b, sizeof(b), "%d:%02d ago", secs / 60, secs % 60);
+    return b;
+}
+
+static std::string backText(int secs) {
+    char b[32];
+    if (secs < 60) snprintf(b, sizeof(b), "Back %d second%s", secs, secs == 1 ? "" : "s");
+    else snprintf(b, sizeof(b), "Back %d:%02d", secs / 60, secs % 60);
+    return b;
+}
+
+// Full screen: a big picture of the point chosen, a strip of five around it
+// and a timeline. Left/Right: a second, Up/Down: ten, Enter: go back there.
+class RewindDialog : public GuiDialog {
+public:
+    explicit RewindDialog(Gui& g) : GuiDialog(g) {
+        gui.host.emu().makeThumb(nowThumb);
+        sel = items() - 1;   // "Now"
+    }
+
+    int items() const { return (int)gui.host.emu().rewind.count() + 1; }
+    const std::vector<uint16_t>& thumb(int i) const {
+        const RewindHistory& r = gui.host.emu().rewind;
+        return i < (int)r.count() ? r.at(i).thumb : nowThumb;
+    }
+    int age(int i) const {
+        const RewindHistory& r = gui.host.emu().rewind;
+        return i < (int)r.count() ? r.ageSeconds(i) : 0;
+    }
+
+    void draw(uint32_t) override {
+        const int TW = RewindHistory::THUMB_W, TH = RewindHistory::THUMB_H;
+        static const uint32_t BG = 0x141420, HI = 0xFFC800, DIM = 0x9696AA;
+        int n = items();
+        sel = std::max(0, std::min(sel, n - 1));
+        fill(0, 0, Gui::W, Gui::H, BG);
+        fill(0, 0, Gui::W, 12, C_TITLE);
+        text(4, 2, "Rewind", C_WHITE);
+        std::string cnt = std::to_string(n - 1) + " points";
+        text(Gui::W - 4 - textWidth(cnt), 2, cnt, DIM);
+
+        // The chosen one, big (one picture pixel per canvas pixel)
+        int px = (Gui::W - TW) / 2, py = 15;
+        fill(px - 2, py - 2, TW + 4, TH + 4, HI);
+        blitThumb(px, py, TW, TH, thumb(sel), TW, TH);
+        std::string lbl = sel == n - 1 ? "Now" : ageText(age(sel));
+        text((Gui::W - textWidth(lbl)) / 2, py + TH + 4, lbl, C_WHITE);
+
+        // Strip: five pictures, the chosen one in the middle
+        stripY = py + TH + 16;
+        for (int k = -2; k <= 2; k++) {
+            int i = sel + k;
+            if (i < 0 || i >= n) continue;
+            int tx = slotX(k), b = k == 0 ? 2 : 1;
+            fill(tx - b, stripY - b, SW + 2 * b, SH + 2 * b, k == 0 ? HI : 0x5A5A6E);
+            blitThumb(tx, stripY, SW, SH, thumb(i), TW, TH);
+            if (i == n - 1) {
+                fill(tx, stripY + SH - 9, SW, 9, 0);
+                text(tx + (SW - textWidth("Now")) / 2, stripY + SH - 9, "Now", C_WHITE);
+            }
+        }
+        if (sel - 2 > 0) text(0, stripY + SH / 2 - 4, "<", HI);
+        if (sel + 2 < n - 1) text(Gui::W - CHAR_W, stripY + SH / 2 - 4, ">", HI);
+
+        // Timeline: a tick for each point, oldest on the left
+        int y = stripY + SH + 5, lx = 8, lw = Gui::W - 16;
+        hline(lx, y + 2, lw, 0x46465A);
+        int oldest = n > 1 ? age(0) : 0;
+        auto posOf = [&](int a) { return lx + (oldest > 0 ? (int)((long)(oldest - a) * (lw - 1) / oldest) : lw - 1); };
+        bool sparse = n * 4 > lw;
+        for (int i = 0; i < n; i++) {
+            int a = age(i);
+            if (!sparse || a % 10 == 0) vline(posOf(a), y + 1, 3, DIM);
+        }
+        fill(posOf(age(sel)) - 1, y, 3, 5, HI);
+
+        const char* hint = "<> 1s  ^v 10s  Enter: go back  Esc: cancel";
+        text((Gui::W - textWidth(hint)) / 2, Gui::H - 11, hint, DIM);
+    }
+
+    Result key(int sc, int, bool, bool) override {
+        int n = items();
+        switch (sc) {
+        case SDL_SCANCODE_LEFT: sel = std::max(0, sel - 1); break;
+        case SDL_SCANCODE_RIGHT: sel = std::min(n - 1, sel + 1); break;
+        case SDL_SCANCODE_UP: case SDL_SCANCODE_PAGEUP: sel = std::max(0, sel - 10); break;
+        case SDL_SCANCODE_DOWN: case SDL_SCANCODE_PAGEDOWN: sel = std::min(n - 1, sel + 10); break;
+        case SDL_SCANCODE_HOME: sel = 0; break;
+        case SDL_SCANCODE_END: sel = n - 1; break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: return pick();
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_F7: return Result::Close;
+        }
+        return Result::Keep;
+    }
+
+    Result mouse(int mx, int my, int button, bool down, uint32_t) override {
+        if (!down) return Result::Keep;
+        if (button == 3) return Result::Close;
+        if (button != 1) return Result::Keep;
+        int n = items();
+        if (my >= stripY && my < stripY + SH) {
+            for (int k = -2; k <= 2; k++) {
+                int i = sel + k;
+                if (i < 0 || i >= n || mx < slotX(k) || mx >= slotX(k) + SW) continue;
+                if (k == 0) return pick();   // the chosen one again: go
+                sel = i;
+            }
+        } else if (my > 12 && my < stripY - 12) {
+            return pick();   // the big picture
+        }
+        return Result::Keep;
+    }
+
+    Result wheel(int dy) override {
+        sel = std::max(0, std::min(items() - 1, sel - dy));
+        return Result::Keep;
+    }
+
+private:
+    enum { SW = 44, SH = 30 };
+    static int slotX(int k) { return 6 + (k + 2) * (SW + 10); }
+    int sel = 0, stripY = 0;
+    std::vector<uint16_t> nowThumb;
+
+    Result pick() {
+        Emulator& e = gui.host.emu();
+        if (sel >= (int)e.rewind.count()) return Result::Close;   // "Now"
+        int a = age(sel);
+        std::string err;
+        if (e.rewind.rewindTo(e, (size_t)sel, err)) gui.toast(backText(a), SDL_GetTicks());
+        else gui.toast("Rewind: " + err, SDL_GetTicks());
+        return Result::Close;
+    }
+};
+
+// ---------------------------------------------------------------- save states
+
+// Four slots with their pictures and when they were saved
+class SlotsDialog : public GuiDialog {
+public:
+    SlotsDialog(Gui& g, bool save) : GuiDialog(g), saving(save) {
+        x = 10; y = BAR_H + 2; w = Gui::W - 20; h = Gui::H - y - 3;
+        Emulator& e = gui.host.emu();
+        int newest = -1;
+        int64_t newestAt = 0;
+        for (int i = 0; i < 4; i++) {
+            used[i] = e.slotInfo(i + 1, thumbs[i], when[i]);
+            if (used[i] && when[i] >= newestAt) { newest = i; newestAt = when[i]; }
+        }
+        // Loading: start on the newest; saving: on the first empty one
+        sel = 0;
+        if (!saving && newest >= 0) sel = newest;
+        if (saving)
+            for (int i = 3; i >= 0; i--)
+                if (!used[i]) sel = i;
+    }
+
+    void draw(uint32_t) override {
+        window(x, y, w, h, std::string(saving ? "Save State" : "Load State") + " - " + gui.host.emu().slotName());
+        for (int i = 0; i < 4; i++) {
+            int cx, cy;
+            cell(i, cx, cy);
+            int tx = cx + (CW - TW) / 2;
+            bool on = i == sel;
+            fill(tx - 2, cy - 2, TW + 4, TH + 4, on ? C_TITLE : C_SHADOW);
+            if (used[i]) {
+                blitThumb(tx, cy, TW, TH, thumbs[i], RewindHistory::THUMB_W, RewindHistory::THUMB_H);
+            } else {
+                fill(tx, cy, TW, TH, 0x303030);
+                text(tx + (TW - textWidth("Empty")) / 2, cy + TH / 2 - 4, "Empty", C_GRAY);
+            }
+            std::string name = "Slot " + std::to_string(i + 1);
+            text(cx + (CW - textWidth(name)) / 2, cy + TH + 3, name, on ? C_TITLE : C_TEXT);
+            std::string t = used[i] ? fitText(Emulator::savedAtText(when[i]), CW) : (saving ? "" : "-");
+            text(cx + (CW - textWidth(t)) / 2, cy + TH + 11, t, C_SHADOW);
+        }
+    }
+
+    Result key(int sc, int kc, bool, bool) override {
+        switch (sc) {
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_RIGHT: sel ^= 1; break;
+        case SDL_SCANCODE_UP: case SDL_SCANCODE_DOWN: sel ^= 2; break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE: return go(sel);
+        case SDL_SCANCODE_ESCAPE: return Result::Close;
+        default:
+            if (kc >= '1' && kc <= '4') return go(kc - '1');
+        }
+        return Result::Keep;
+    }
+
+    Result mouse(int mx, int my, int button, bool down, uint32_t) override {
+        if (!down) return Result::Keep;
+        if (button == 3) return Result::Close;
+        if (button != 1) return Result::Keep;
+        for (int i = 0; i < 4; i++) {
+            int cx, cy;
+            cell(i, cx, cy);
+            if (inside(mx, my, cx, cy - 2, CW, TH + 22)) return go(i);
+        }
+        if (!inside(mx, my, x, y, w, h)) return Result::Close;
+        return Result::Keep;
+    }
+
+private:
+    enum { CW = 125, TW = 82, TH = 56 };
+    bool saving;
+    int x, y, w, h, sel = 0;
+    bool used[4] = {};
+    std::vector<uint16_t> thumbs[4];
+    int64_t when[4] = {};
+
+    void cell(int i, int& cx, int& cy) const {
+        cx = x + 3 + (i & 1) * (CW + 2);
+        cy = y + 15 + (i >> 1) * 80;
+    }
+
+    Result go(int i) {
+        sel = i;
+        if (!saving && !used[i]) return Result::Keep;
+        Emulator& e = gui.host.emu();
+        std::string err, slot = "slot " + std::to_string(i + 1);
+        if (saving ? e.saveSlot(i + 1, err) : e.loadSlot(i + 1, err)) {
+            gui.toast(saving ? "Saved to " + slot : "Loaded " + slot, SDL_GetTicks());
+            return Result::Close;
+        }
+        gui.showMessage(saving ? "Save State" : "Load State",
+                        std::string("Couldn't ") + (saving ? "save to " : "load ") + slot + ":\n" + err);
+        return Result::Keep;
+    }
+};
+
 // ---------------------------------------------------------------- menus
 
 enum MenuId {
-    M_DISK1 = 1, M_DISK2, M_EJECT1, M_EJECT2, M_SHOT, M_PASTE, M_EXIT,
-    M_RESET, M_POWER, M_WARP, M_FASTDISK, M_CAPS, M_SOUND, M_JOYINFO,
+    M_DISK1 = 1, M_DISK2, M_EJECT1, M_EJECT2, M_SAVESTATE, M_LOADSTATE, M_SHOT, M_PASTE, M_EXIT,
+    M_REWIND, M_BACK5, M_REWINDON,
+    M_JOY_AUTO, M_JOY_PAD, M_JOY_KEYPAD, M_JOY_MOUSE, M_JOY_NONE,
+    M_RESET, M_POWER, M_WARP, M_FASTDISK, M_CAPS, M_SOUND,
     M_COLOR, M_GREEN, M_AMBER, M_WHITE, M_SCAN, M_FULL,
     M_KEYS, M_ABOUT
 };
@@ -399,6 +668,7 @@ static std::vector<Menu> buildMenus(GuiHost& host) {
     std::vector<Menu> m;
     Menu file{"File", {{"Insert Disk 1...", "F3", M_DISK1}, {"Insert Disk 2...", "F4", M_DISK2},
                        {"Eject Disk 1", "", M_EJECT1}, {"Eject Disk 2", "", M_EJECT2},
+                       {"", "", 0}, {"Save State...", "F2", M_SAVESTATE}, {"Load State...", "Sh+F2", M_LOADSTATE},
                        {"", "", 0}, {"Save Screenshot", "", M_SHOT}}};
     if (host.canPaste()) file.items.push_back({"Paste Text", "Sh+Ins", M_PASTE});
     file.items.push_back({"", "", 0});
@@ -408,10 +678,17 @@ static std::vector<Menu> buildMenus(GuiHost& host) {
     std::string joy = host.joystickName();
     m.push_back({"Machine", {{"Reset", "F12", M_RESET}, {"Power Cycle", "Ctrl+F12", M_POWER},
                              {"", "", 0},
-                             {"Warp Speed", "F8", M_WARP}, {"Fast Disk Access", "", M_FASTDISK},
-                             {"Caps Lock", "", M_CAPS}, {"Sound", "F9", M_SOUND},
+                             {"Rewind...", "F7", M_REWIND}, {"Back 5 Seconds", "Sh+F7", M_BACK5},
+                             {"Keep Rewind History", "", M_REWINDON},
                              {"", "", 0},
-                             {"Joystick: " + (joy.empty() ? std::string("none") : joy), "", M_JOYINFO}}});
+                             {"Warp Speed", "F8", M_WARP}, {"Fast Disk Access", "", M_FASTDISK},
+                             {"Caps Lock", "", M_CAPS}, {"Sound", "F9", M_SOUND}}});
+
+    m.push_back({"Input", {{"Auto Joystick", "", M_JOY_AUTO},
+                           {"Gamepad: " + (joy.empty() ? std::string("none") : joy), "", M_JOY_PAD},
+                           {"Numeric Keypad", "", M_JOY_KEYPAD},
+                           {"Mouse", "", M_JOY_MOUSE},
+                           {"No Joystick", "", M_JOY_NONE}}});
 
     Menu video{"Video", {{"Color Monitor", "F5", M_COLOR}, {"Green Monitor", "", M_GREEN},
                          {"Amber Monitor", "", M_AMBER}, {"White Monitor", "", M_WHITE},
@@ -436,6 +713,12 @@ static bool itemChecked(GuiHost& host, int id) {
     case M_WHITE: return e.video.displayType == AppleIIVideo::MONO_WHITE;
     case M_SCAN: return e.video.scanlines;
     case M_FULL: return host.isFullscreen();
+    case M_REWINDON: return e.rewind.enabled;
+    case M_JOY_AUTO: return e.joyMode == Emulator::JOY_AUTO;
+    case M_JOY_PAD: return e.joyMode == Emulator::JOY_GAMEPAD;
+    case M_JOY_KEYPAD: return e.joyMode == Emulator::JOY_KEYPAD;
+    case M_JOY_MOUSE: return e.joyMode == Emulator::JOY_MOUSE;
+    case M_JOY_NONE: return e.joyMode == Emulator::JOY_NONE;
     }
     return false;
 }
@@ -444,7 +727,7 @@ static bool itemEnabled(GuiHost& host, int id) {
     switch (id) {
     case M_EJECT1: return host.emu().disk.drive(0).loaded;
     case M_EJECT2: return host.emu().disk.drive(1).loaded;
-    case M_JOYINFO: return false;
+    case M_REWIND: case M_BACK5: return host.emu().rewind.count() > 0;
     }
     return true;
 }
@@ -458,11 +741,14 @@ static int menuTitleX(const std::vector<Menu>& m, int menu) {
 static const char* KEYS_TEXT =
     "F10 or right-click   Menus\n"
     "F3 / F4              Insert disk 1 / 2\n"
+    "F2 / Shift+F2        Save / load state\n"
     "F5 / F6              Monitor / scanlines\n"
+    "F7 / Shift+F7        Rewind / back 5 seconds\n"
     "F8 / F9              Warp speed / sound\n"
     "F12                  Reset (Ctrl-Reset)\n"
     "Ctrl+F12             Power cycle\n"
     "Left / Right Alt     Open / Closed Apple\n"
+    "Keypad 1-9, 0, .     Joystick, buttons (Input menu)\n"
     "Ctrl+Q               Exit";
 
 // ---------------------------------------------------------------- Gui
@@ -488,6 +774,34 @@ void Gui::openDiskBrowser(int drive) {
     barOpen = true;
     openMenu = -1;
     dialog.reset(new DiskDialog(*this, drive));
+}
+
+void Gui::openRewind() {
+    if (host.emu().rewind.count() == 0) {
+        toast(host.emu().rewind.enabled ? "Nothing to rewind to yet" : "Rewind history is off (Machine menu)",
+              SDL_GetTicks());
+        return;
+    }
+    barOpen = true;
+    openMenu = -1;
+    dialog.reset(new RewindDialog(*this));
+}
+
+void Gui::backSeconds(int seconds) {
+    std::string err;
+    Emulator& e = host.emu();
+    if (e.rewind.count() == 0) err = e.rewind.enabled ? "nothing to rewind to yet" : "rewind history is off";
+    int i = e.rewind.indexSecondsAgo(seconds);
+    int a = i >= 0 ? e.rewind.ageSeconds((size_t)i) : 0;
+    close();
+    if (i >= 0 && e.rewind.rewindTo(e, (size_t)i, err)) toast(backText(a), SDL_GetTicks());
+    else toast("Rewind: " + err, SDL_GetTicks());
+}
+
+void Gui::openStates(bool save) {
+    barOpen = true;
+    openMenu = -1;
+    dialog.reset(new SlotsDialog(*this, save));
 }
 
 void Gui::showMessage(const std::string& title, const std::string& text) {
@@ -569,6 +883,24 @@ void Gui::runItem(int menu, int item) {
     switch (it.id) {
     case M_DISK1: dialog.reset(new DiskDialog(*this, 0)); return;
     case M_DISK2: dialog.reset(new DiskDialog(*this, 1)); return;
+    case M_SAVESTATE: dialog.reset(new SlotsDialog(*this, true)); return;
+    case M_LOADSTATE: dialog.reset(new SlotsDialog(*this, false)); return;
+    case M_REWIND: dialog.reset(new RewindDialog(*this)); return;
+    case M_BACK5: backSeconds(5); return;
+    case M_JOY_AUTO: case M_JOY_PAD: case M_JOY_KEYPAD: case M_JOY_MOUSE: case M_JOY_NONE: {
+        e.joyMode = (Emulator::JoyMode)(it.id - M_JOY_AUTO);
+        e.releaseKeypad();
+        e.mouseButton[0] = e.mouseButton[1] = false;
+        static const char* says[] = {"Joystick: a gamepad, or the numeric keypad", "Joystick: the gamepad",
+                                     "Joystick: keypad 1-9, buttons 0 and .", "Joystick: the mouse (F10 for menus)",
+                                     "No joystick"};
+        toast(says[e.joyMode], now);
+        break;
+    }
+    case M_REWINDON:
+        e.rewind.enabled = !e.rewind.enabled;
+        if (!e.rewind.enabled) e.rewind.clear();
+        break;
     case M_EJECT1: e.disk.eject(0); toast("Drive 1 ejected", now); break;
     case M_EJECT2: e.disk.eject(1); toast("Drive 2 ejected", now); break;
     case M_SHOT: close(); host.screenshot(); return;
@@ -667,6 +999,8 @@ bool Gui::keyDown(int sc, int kc, bool ctrl, bool shift, uint32_t now) {
 }
 
 bool Gui::mouseMove(int x, int y, uint32_t now) {
+    // The mouse is the Apple's joystick: it doesn't bring up the menu bar (F10 does)
+    if (!active() && host.emu().mouseIsJoystick()) return false;
     if (x != mouseX || y != mouseY) {
         mouseX = std::max(0, std::min(W - 1, x));
         mouseY = std::max(0, std::min(H - 1, y));
@@ -685,6 +1019,7 @@ bool Gui::mouseMove(int x, int y, uint32_t now) {
 }
 
 bool Gui::mouseButton(int x, int y, int button, bool down, uint32_t now) {
+    if (!active() && host.emu().mouseIsJoystick()) return false;
     mouseMove(x, y, now);
     if (pendingMessage) {
         if (pendingMessage->mouse(mouseX, mouseY, button, down, now) == Result::Close) {
