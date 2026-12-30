@@ -5,8 +5,8 @@
 ; scrolling, keyboard input with a cursor, line input, lo-res graphics,
 ; paddles, delays, the reset and interrupt handling), enough for DOS 3.3 to
 ; boot and BRUN a program and for most games. There is no BASIC: a
-; "]" prompt reads lines so that DOS commands work (CATALOG, BRUN, PR#6...),
-; and anything that needs Applesoft says so.
+; "]" prompt reads lines so that DOS commands work (CATALOG, BRUN...),
+; PR#6 boots the disk, and anything that needs Applesoft says so.
 ;
 ; Build: ca65 -D ENHANCED=1 testrom.s && ld65 -C testrom.cfg -o TESTENH.bin testrom.o
 ;        (ENHANCED=0 for TESTIIE.bin, the unenhanced //e with its 6502)
@@ -98,9 +98,63 @@ BWARM:  ldx #$FF
         jsr GETLNZ
         txa
         beq @line               ; empty, or a DOS command that DOS has run
+        jsr PRSLOT              ; PR#n / IN#n: boot slot n (no return)
+        bcs @line               ; PR#0 / IN#0
         ldx #<MSGNOBASIC
         jsr PRMSG
         jmp @line
+
+; PR#n or IN#n (n = 1-7) starts the card in slot n, so PR#6 boots the disk
+; in slot 6 as it does in BASIC. PR#0 / IN#0 put the screen and keyboard back
+; (returns with C set). Anything else returns with C clear.
+PRSLOT: ldy #0
+        jsr NEXTCH
+        cmp #'P'|$80
+        bne @in
+        jsr NEXTCH
+        cmp #'R'|$80
+        bne @no
+        beq @hash
+@in:    cmp #'I'|$80
+        bne @no
+        jsr NEXTCH
+        cmp #'N'|$80
+        bne @no
+@hash:  jsr NEXTCH
+        cmp #'#'|$80
+        bne @no
+        jsr NEXTCH
+        sec
+        sbc #'0'|$80
+        cmp #8
+        bcs @no
+        sta YSAV1
+        jsr NEXTCH
+        cmp #$8D                ; nothing after the slot number
+        bne @no
+        lda YSAV1
+        beq @zero
+        ora #$C0
+        sta PTR+1
+        lda #0
+        sta PTR
+        jmp (PTR)
+@zero:  jsr SETVID
+        jsr SETKBD
+        sec
+        rts
+@no:    clc
+        rts
+
+; The next character of BUF that isn't a space, in upper case
+NEXTCH: lda BUF,y
+        iny
+        cmp #$A0
+        beq NEXTCH
+        cmp #$E0
+        bcc @done
+        and #$DF
+@done:  rts
 
 NORUN:  ldx #<MSGNORUN
         jsr PRMSG

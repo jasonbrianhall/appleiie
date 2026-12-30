@@ -8,7 +8,8 @@ BRUN a program (Lode Runner, for example) work, and so do disks with their
 own boot code (Prince of Persia).
 
 There is no BASIC. You get a "]" prompt that takes DOS commands (CATALOG,
-BRUN, PR#6 and so on); anything else says "?NO BASIC IN THIS TEST ROM".
+BRUN and so on). PR#6 boots the disk in slot 6, as in BASIC, even when
+no DOS is loaded; anything else says "?NO BASIC IN THIS TEST ROM".
 Disks that start a BASIC program need a real Apple //e ROM.
 
   TESTENH.bin   enhanced //e ID bytes (65C02)
