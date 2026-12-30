@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <vector>
+#include "testrom.h"
 
 AppleIIMemory::AppleIIMemory() {
     memset(rom, 0xFF, sizeof(rom));
@@ -26,7 +27,15 @@ bool AppleIIMemory::loadROM(const std::string& filename, std::string& error) {
         return false;
     }
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    return loadROMData(data, error);
+}
 
+void AppleIIMemory::loadBuiltinROM() {
+    std::string err;
+    loadROMData(std::vector<uint8_t>(TEST_ROM, TEST_ROM + sizeof(TEST_ROM)), err);
+}
+
+bool AppleIIMemory::loadROMData(const std::vector<uint8_t>& data, std::string& error) {
     memset(rom, 0xFF, sizeof(rom));
     const uint8_t* image = nullptr;
 

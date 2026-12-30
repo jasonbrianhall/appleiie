@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 class AppleIIVideo;
 class StateWriter;
@@ -63,6 +64,10 @@ public:
 
     // Load a ROM file and select the machine model from its size / ID bytes.
     bool loadROM(const std::string& filename, std::string& error);
+    bool loadROMData(const std::vector<uint8_t>& data, std::string& error);
+    // The test ROM built into the program (Applefreerom/testrom.s): used
+    // when no Apple ROM is found
+    void loadBuiltinROM();
 
     void powerOn();   // clear RAM, reset all switches
     void reset();     // Ctrl-Reset: reset soft switches (RAM preserved)

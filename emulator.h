@@ -157,9 +157,18 @@ public:
             return false;
         }
         cpu.is65C02 = mem.model == AppleModel::APPLE_IIE_ENHANCED;
+        builtinROM = false;
         static const char* names[] = {"Apple ][+", "Apple //e", "Apple //e (enhanced)"};
         printf("ROM: %s -> %s\n", path.c_str(), names[(int)mem.model]);
         return true;
+    }
+
+    bool builtinROM = false;    // running the built-in test ROM (no BASIC)
+    void loadBuiltinROM() {
+        mem.loadBuiltinROM();
+        cpu.is65C02 = mem.model == AppleModel::APPLE_IIE_ENHANCED;
+        builtinROM = true;
+        printf("ROM: none found, using the built-in test ROM (no BASIC)\n");
     }
 
     const char* modelName() const {

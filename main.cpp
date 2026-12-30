@@ -698,6 +698,7 @@ static void runGTK(int argc, char* argv[]) {
 
     gtk_widget_set_can_focus(g_drawing, TRUE);
     gtk_widget_show_all(g_window);
+    if (g_emu->builtinROM) notice("No Apple ROM given: test ROM, no BASIC");
     gtk_widget_grab_focus(g_drawing);
     update_title();
 
@@ -825,10 +826,19 @@ static std::string stateFolder() {
     return base + "/appleiie/states";
 }
 
+static bool isDiskImage(const std::string& name) {
+    size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string e = name.substr(dot + 1);
+    for (char& c : e) c = (char)tolower((unsigned char)c);
+    return e == "dsk" || e == "do" || e == "po" || e == "nib" || e == "woz";
+}
+
 static void usage(const char* prog) {
     std::cerr
-        << "Usage: " << prog << " [options] <rom.bin> [disk1] [disk2] [more disks...]\n\n"
-        << "ROM:   12K Apple ][/][+ ROM or 16K Apple //e (enhanced) ROM\n"
+        << "Usage: " << prog << " [options] [rom.bin] [disk1] [disk2] [more disks...]\n\n"
+        << "ROM:   12K Apple ][/][+ ROM or 16K Apple //e (enhanced) ROM; without one, the\n"
+        << "       built-in test ROM runs (DOS 3.3 disks boot, but there is no BASIC)\n"
         << "Disks: .dsk / .do (DOS 3.3 order), .po (ProDOS order), .nib, .woz\n\n"
         << "Options:\n"
         << "  -ncurses             Text-only terminal frontend\n"
@@ -881,18 +891,15 @@ int main(int argc, char* argv[]) {
         else if (a == "-debug") debugLog.open("debug.log", std::ios::trunc);
         else if (a == "-h" || a == "-help" || a == "--help") { usage(argv[0]); return 0; }
         else if (!a.empty() && a[0] == '-') { std::cerr << "Unknown option " << a << "\n"; usage(argv[0]); return 1; }
-        else if (rom.empty()) rom = a;
+        else if (rom.empty() && !isDiskImage(a)) rom = a;
         else disks.push_back(a);
-    }
-    if (rom.empty()) {
-        usage(argv[0]);
-        return 1;
     }
 
     static Emulator emu;
     g_emu = &emu;
     emu.wallClock = wallClockSeconds;
-    if (!emu.loadROM(rom)) return 1;
+    if (rom.empty()) emu.loadBuiltinROM();
+    else if (!emu.loadROM(rom)) return 1;
     emu.diskSet = disks;   // more than two: Shift+F3 goes through them
     for (size_t d = 0; d < disks.size() && d < 2; d++) {
         if (!emu.insertDisk((int)d, disks[d], writeProtect))

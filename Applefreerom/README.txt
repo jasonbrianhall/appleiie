@@ -14,5 +14,9 @@ Disks that start a BASIC program need a real Apple //e ROM.
   TESTENH.bin   enhanced //e ID bytes (65C02)
   TESTIIE.bin   unenhanced //e ID bytes (NMOS 6502)
 
+The emulator has TESTENH.bin built in (testrom.h) and uses it when no
+Apple ROM is found.
+
 Load it like any ROM:  ./appleiie Applefreerom/TESTENH.bin "Lode Runner.do"
-Make them again:       Applefreerom/build.sh   (needs cc65: ca65 and ld65)
+Make them again:       Applefreerom/build.sh   (needs cc65 and python3; also
+                       rewrites ../testrom.h)

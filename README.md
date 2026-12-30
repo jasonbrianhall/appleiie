@@ -47,7 +47,9 @@ See [Releases](https://github.com/jasonbrianhall/appleiie/releases).
 
 No Apple ROM is included. The Windows and DOS versions look for
 `APPLE2E.ROM` (or `APPLE2P.ROM`) next to the program, in the current folder,
-and on Windows in `%APPDATA%\appleiie`.
+and on Windows in `%APPDATA%\appleiie`. If there is none, the built-in test
+ROM from `Applefreerom/` runs: DOS 3.3 disks and games boot, but there is no
+BASIC.
 
 ## Building
 
@@ -76,11 +78,12 @@ The MS-DOS version is built from `msdos/` with DJGPP; see
 ## Usage
 
 ```bash
-./appleiie [options] <rom.bin> [disk1] [disk2]
+./appleiie [options] [rom.bin] [disk1] [disk2]
 ```
 
 ROM images are not included. Use a 12K Apple ][+ ROM or a 16K //e ROM dump
-(`$C000-$FFFF`). The machine type is detected from the ROM. If you start
+(`$C000-$FFFF`). The machine type is detected from the ROM. Without one, the
+built-in test ROM runs (no BASIC). If you start
 without a disk, the machine boots straight to BASIC. You can insert a disk
 later (F3) and type `PR#6` to boot it.
 

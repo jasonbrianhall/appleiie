@@ -485,6 +485,7 @@ static void usage(const char* prog) {
     SDL_Log("Usage: %s [options] [rom.bin] [disk1] [disk2] [more disks...]\n"
             "  ROM defaults to APPLE2E.ROM (or APPLE2P.ROM / APPLE2.ROM) in this folder,\n"
             "  the program's folder, or the per-user folder (%%APPDATA%%\\appleiie on Windows).\n"
+            "  With none, the built-in test ROM runs: DOS 3.3 disks boot, but there is no BASIC.\n"
             "  Disks: .dsk .do .po .nib .woz\n"
             "Options:\n"
             "  -wp            insert disks write-protected\n"
@@ -561,20 +562,15 @@ int main(int argc, char* argv[]) {
     }
     if (rom.empty()) rom = findRom();
     if (rom.empty()) {
-        usage(argv[0]);
-        std::string msg = "No Apple II ROM was found.\n\nPut a 16K Apple //e ROM named APPLE2E.ROM "
-                          "(or a 12K ][+ ROM named APPLE2P.ROM) in one of these folders:\n\n";
-        for (const std::string& d : romFolders()) msg += "  " + (d.empty() ? std::string("the current folder") : d) + "\n";
-        msg += "\nor give it on the command line: appleiie rom.bin [disk1] [disk2]";
-        SDL_Log("%s", msg.c_str());
-        if (!IS_DOS) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Apple IIe Emulator", msg.c_str(), nullptr);
-        return 1;
+        SDL_Log("No Apple II ROM found (APPLE2E.ROM, APPLE2P.ROM or APPLE2.ROM in this folder,\n"
+                "the program's folder or the per-user folder): using the built-in test ROM");
     }
 
     static Emulator e;
     emu = &e;
     e.wallClock = wallClock;
-    if (!e.loadROM(rom)) return 1;
+    if (rom.empty()) e.loadBuiltinROM();
+    else if (!e.loadROM(rom)) return 1;
     e.diskSet = disks;   // more than two: Shift+F3 goes through them
     for (size_t d = 0; d < disks.size() && d < 2; d++)
         if (!e.insertDisk((int)d, disks[d], writeProtect))
@@ -624,7 +620,7 @@ int main(int argc, char* argv[]) {
     if (!noSound) startAudio();
     static Gui g(host);
     gui = &g;
-    message("F10 or right-click: menus");
+    message(e.builtinROM ? "No Apple ROM found: test ROM, no BASIC" : "F10 or right-click: menus");
 
     // On DOS, drawing the screen is the expensive part: 30 frames a second.
     const double frameInterval = IS_DOS ? 1.0 / 30 : 1.0 / 60;
