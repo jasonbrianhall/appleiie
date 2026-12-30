@@ -300,6 +300,12 @@ public:
         int tw = textWidth(title) + 16;
         for (auto& l : lines) tw = std::max(tw, textWidth(l) + 16);
         w = std::min(Gui::W - 8, std::max(tw, 90));
+        // Never taller than the screen below the menu bar, so OK stays visible
+        const int maxLines = (Gui::H - BAR_H - 2 - 16 - 22) / LINE_H;
+        if ((int)lines.size() > maxLines) {
+            lines.resize(maxLines);
+            lines.back() = "...";
+        }
         h = 16 + (int)lines.size() * LINE_H + 22;
         x = (Gui::W - w) / 2;
         y = std::max(BAR_H + 2, (Gui::H - h) / 2);
@@ -856,20 +862,21 @@ static int menuTitleX(const std::vector<Menu>& m, int menu) {
     return x;
 }
 
+// Each line fits the dialog without wrapping (42 characters at most)
 static const char* KEYS_TEXT =
-    "F10 or right-click   Menus\n"
-    "F3 / F4              Insert disk 1 / 2\n"
-    "Shift+F3 / Shift+F4  Next side in drive 1 / 2\n"
-    "Ctrl+F3              Swap drives 1 and 2\n"
-    "F2 / Shift+F2        Save / load state\n"
-    "F5 / F6              Monitor / scanlines\n"
-    "F7 / Shift+F7        Rewind / back 5 seconds\n"
-    "F8 / F9              Warp speed / sound\n"
-    "F12                  Reset (Ctrl-Reset)\n"
-    "Ctrl+F12             Power cycle\n"
-    "Left / Right Alt     Open / Closed Apple\n"
-    "Keypad 1-9, 0, .     Joystick, buttons (Input menu)\n"
-    "Ctrl+Q               Exit";
+    "F10, right-click   Menus\n"
+    "F3 / F4            Insert disk 1 / 2\n"
+    "Shift+F3 / F4      Next side, drive 1 / 2\n"
+    "Ctrl+F3            Swap drives 1 and 2\n"
+    "F2 / Shift+F2      Save / load state\n"
+    "F5 / F6            Monitor / scanlines\n"
+    "F7 / Shift+F7      Rewind / back 5 seconds\n"
+    "F8 / F9            Warp speed / sound\n"
+    "F12                Reset (Ctrl-Reset)\n"
+    "Ctrl+F12           Power cycle\n"
+    "Left / Right Alt   Open / Closed Apple\n"
+    "Keypad 1-9, 0, .   Joystick and buttons\n"
+    "Ctrl+Q             Exit";
 
 // ---------------------------------------------------------------- Gui
 
